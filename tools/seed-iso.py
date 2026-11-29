@@ -52,10 +52,21 @@ def published(root, repository):
     return found
 
 
-def tag_version(key):
-    tags = subprocess.run(['git', 'tag', '-l', key + '/v*'], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
-    versions = [t.split('/v', 1)[1] for t in tags if re.fullmatch(r'[0-9]+(\.[0-9]+)*', t.split('/v', 1)[1])]
-    return max(versions, key=version_key) if versions else '0.0.1'
+def recipe_versions(recipes):
+    """Find the highest released versions reachable from this checkout."""
+    if subprocess.check_output(['git', 'rev-parse', '--is-shallow-repository'], cwd=ROOT, text=True).strip() == 'true':
+        raise ValueError('building installer seed packages needs full history and tags: git fetch --unshallow --tags')
+    tags = subprocess.check_output(['git', 'tag', '--merged', 'HEAD', '--list', '*/v*'], cwd=ROOT, text=True)
+    versions = {}
+    for tag in tags.splitlines():
+        key, _, version = tag.rpartition('/v')
+        if key not in recipes or recipes[key]['kind'] != 'data' or not re.fullmatch(r'[0-9]+(\.[0-9]+)*', version):
+            continue
+        if key not in versions or version_key(version) > version_key(versions[key]):
+            versions[key] = version
+    if not versions:
+        raise ValueError('no reachable package release tags for installer seed packages: git fetch --tags')
+    return versions
 
 
 # Every package generator recipes.json may name; deploy/distributor/poll.py must know the same ones
@@ -63,13 +74,14 @@ def tag_version(key):
 GENERATORS = ('manuals', 'fonts', 'icons', 'icons-bold', 'icons-fine', 'sounds', 'native')
 
 def build_recipes(repository, keys, work):
-    """Builds every data recipe of REPOSITORY from this checkout, at its newest tag's version."""
-    subprocess.run(['dotnet', 'build', str(ROOT / 'tools/Zenith.PackageTool'), '-c', 'Release', '--nologo'], check=True, stdout=subprocess.DEVNULL)
+    """Builds every data recipe of REPOSITORY from this checkout, at its newest reachable tag's version."""
     recipes = json.loads((ROOT / 'deploy/distributor/recipes.json').read_text())
+    versions = recipe_versions(recipes)
+    subprocess.run(['dotnet', 'build', str(ROOT / 'tools/Zenith.PackageTool'), '-c', 'Release', '--nologo'], check=True, stdout=subprocess.DEVNULL)
     built = []
     for key, recipe in recipes.items():
         if recipe['kind'] != 'data' or recipe['repository'] != repository or recipe['name'] in EXCLUDED: continue
-        name, version = recipe['name'], tag_version(key)
+        name, version = recipe['name'], versions.get(key, '0.0.1')
         payload = ROOT / recipe['payload']
         generate = recipe.get('generate')
         if generate in GENERATORS:

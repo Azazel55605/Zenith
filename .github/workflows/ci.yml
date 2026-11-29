@@ -89,6 +89,9 @@ jobs:
       matrix: ${{ fromJSON(needs.build.outputs.native) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The seed builds its packages at release versions reachable from this commit.
+          fetch-depth: ${{ matrix.name == 'installer-seed-smoke' && '0' || '1' }}
       - uses: ./.github/actions/environment
         with:
           guest: 'true'

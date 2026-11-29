@@ -2,6 +2,7 @@
 import importlib.util
 import ast
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,6 +16,35 @@ spec.loader.exec_module(ci)
 
 
 class PlanTests(unittest.TestCase):
+    def test_seed_versions_require_complete_history_and_ignore_future_tags(self):
+        spec = importlib.util.spec_from_file_location('seed_ci', ROOT / 'tools/seed-iso.py')
+        seed = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(seed)
+        recipes = {'zenith-theme-default': {'kind': 'data'}, 'kernel': {'kind': 'kernel'}}
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            repo = directory / 'source'
+            repo.mkdir()
+            def git(*args):
+                return subprocess.check_output(['git', '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+                                                '-c', 'commit.gpgSign=false', *args], cwd=repo, text=True).strip()
+            git('init', '-q')
+            git('commit', '--allow-empty', '-qm', 'candidate')
+            git('tag', 'kernel/v0.0.82')
+            with patch.object(seed, 'ROOT', repo), self.assertRaisesRegex(ValueError, 'git fetch --tags'):
+                seed.recipe_versions(recipes)
+            git('tag', 'zenith-theme-default/v0.1.2')
+            git('tag', 'zenith-theme-default/v0.1.10')
+            git('commit', '--allow-empty', '-qm', 'future release')
+            git('tag', 'zenith-theme-default/v0.2.0')
+            shallow = directory / 'shallow'
+            git('clone', '-q', '--depth=1', '--no-tags', repo.as_uri(), str(shallow))
+            with patch.object(seed, 'ROOT', shallow), self.assertRaisesRegex(ValueError, 'git fetch --unshallow --tags'):
+                seed.recipe_versions(recipes)
+            git('checkout', '--quiet', '--detach', 'HEAD^')
+            with patch.object(seed, 'ROOT', repo):
+                self.assertEqual(seed.recipe_versions(recipes), {'zenith-theme-default': '0.1.10'})
+
     def test_raw_uart_offsets_cannot_match_previous_repeated_cpu_status(self):
         spec=importlib.util.spec_from_file_location('cpu_offset_headless',ROOT/'tools/headless-smoke.py')
         h=importlib.util.module_from_spec(spec);spec.loader.exec_module(h)
