@@ -45,6 +45,8 @@ static void fill(struct page_raster *r, long x0, long y0, long x1, long y1, uint
     }
 }
 
+#include "rounded-box.h"
+
 static void segment(struct page_raster *r, const plot_style_t *style, int x0, int y0, int x1, int y1)
 {
     if (style->stroke_type == PLOT_OP_TYPE_NONE || style->stroke_colour == NS_TRANSPARENT)
@@ -296,6 +298,7 @@ struct gui_bitmap_table zenith_bitmaps = {.create = bitmap_create,
                                           .render = bitmap_render};
 const struct plotter_table zenith_plotters = {.clip = clip,
                                               .arc = arc,
+                                              .rounded_box = rounded_box,
                                               .disc = disc,
                                               .line = line,
                                               .rectangle = rectangle,

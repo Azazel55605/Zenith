@@ -1,0 +1,427 @@
+--- a/content/handlers/javascript/duktape/HTMLElement.bnd
++++ b/content/handlers/javascript/duktape/HTMLElement.bnd
+@@ -10,11 +10,55 @@
+ 
+ prologue HTMLElement()
+ %{
++#include <strings.h>
+ #include <utils/corestrings.h>
++#include "html/private.h"
+ #define HANDLER_MAGIC MAGIC(HANDLER_MAP)
+ %}
+ 
+ init HTMLElement(struct dom_html_element *html_element::element);
++
++method HTMLElement::focus()
++%{
++	html_focus_text_field(priv->parent.parent.node, true);
++	return 0;
++%}
++
++method HTMLElement::blur()
++%{
++	html_focus_text_field(priv->parent.parent.node, false);
++	return 0;
++%}
++
++getter HTMLElement::hidden()
++%{
++	dom_string *value = NULL;
++	dom_element_get_attribute(priv->parent.parent.node, corestring_dom_hidden, &value);
++	if (value && dom_string_caseless_isequal(value, corestring_dom_until_found))
++		duk_push_string(ctx, "until-found");
++	else
++		duk_push_boolean(ctx, value != NULL);
++	dom_string_unref(value);
++	return 1;
++%}
++
++setter HTMLElement::hidden()
++%{
++	dom_string *value = NULL;
++	if (duk_is_string(ctx, 0)) {
++		duk_size_t length;
++		const char *s = duk_get_lstring(ctx, 0, &length);
++		if (length == sizeof("until-found") - 1 && !strncasecmp(s, "until-found", length))
++			value = corestring_dom_until_found;
++	}
++	if (!value && duk_to_boolean(ctx, 0))
++		value = corestring_dom_details_empty;
++	if (value)
++		dom_element_set_attribute(priv->parent.parent.node, corestring_dom_hidden, value);
++	else
++		dom_element_remove_attribute(priv->parent.parent.node, corestring_dom_hidden);
++	return 0;
++%}
+ 
+ getter HTMLElement::nonce();
+ setter HTMLElement::nonce();
+--- a/content/handlers/javascript/duktape/Document.bnd
++++ b/content/handlers/javascript/duktape/Document.bnd
+@@ -96,6 +96,15 @@
+ 	} else {
+ 		duk_push_string(ctx, "");
+ 	}
++	return 1;
++%}
++
++getter Document::activeElement()
++%{
++	dom_node *active = html_active_element(priv->parent.node);
++	if (active) dukky_push_node(ctx, active);
++	else duk_push_null(ctx);
++	dom_node_unref(active);
+ 	return 1;
+ %}
+ 
+--- a/content/handlers/javascript/duktape/netsurf.bnd
++++ b/content/handlers/javascript/duktape/netsurf.bnd
+@@ -160,6 +160,15 @@
+ 
+ prologue ShadowRoot() %{
+ #include "content/handlers/html/markup.h"
++#include "html/private.h"
++%}
++getter ShadowRoot::activeElement()
++%{
++	dom_node *active = html_active_element(((node_private_t *)priv)->node);
++	if (active) dukky_push_node(ctx, active);
++	else duk_push_null(ctx);
++	dom_node_unref(active);
++	return 1;
+ %}
+ getter ShadowRoot::host()
+ %{
+--- a/content/handlers/javascript/WebIDL/dom.idl
++++ b/content/handlers/javascript/WebIDL/dom.idl
+@@ -274,6 +274,7 @@
+ dictionary ShadowRootInit { required DOMString mode; };
+ dictionary AssignedNodesOptions { boolean flatten = false; };
+ interface ShadowRoot : DocumentFragment {
++  readonly attribute Element? activeElement;
+   readonly attribute Element host;
+   readonly attribute DOMString mode;
+   attribute DOMString innerHTML;
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -224,6 +224,7 @@
+ 
+ 	/** Current input focus target type */
+ 	html_focus_type focus_type;
++	dom_node *pending_text_focus; /**< Retained only until a DOM mutation reaches layout. */
+ 	/** Current input focus target */
+ 	union html_focus_owner focus_owner;
+ 
+@@ -358,6 +359,11 @@
+ css_select_results *html_element_style(html_content *html, dom_node *node);
+ bool html_node_is_connected(html_content *html, dom_node *node);
+ void html_dom_modified(html_content *html);
++
++/* Native text caret shared by programmatic focus and physical input. */
++void html_focus_text_field(dom_node *node, bool focus);
++/* Referenced, retargeted for the given document or shadow root. */
++dom_node *html_active_element(dom_node *scope);
+ 
+ bool fire_generic_dom_event(dom_string *type, dom_node *target,
+ 		    bool bubbles, bool cancelable);
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -52,6 +52,7 @@
+ 
+ #include "html/box.h"
+ #include "html/box_textarea.h"
++#include "html/box_construct.h"
+ #include "html/box_inspect.h"
+ #include "html/font.h"
+ #include "html/form_internal.h"
+@@ -1703,6 +1704,116 @@
+ 	content_broadcast((struct content *)html, CONTENT_MSG_DRAG, &msg_data);
+ }
+ 
++static dom_node *html_focused_field(html_content *html)
++{
++	if (html->focus_type != HTML_FOCUS_TEXTAREA)
++		return NULL;
++	struct form_control *control = html->focus_owner.textarea->gadget;
++	return control ? control->node : NULL;
++}
++
++static html_content *html_node_document(dom_node *node)
++{
++	dom_document *doc = NULL;
++	html_content *html = NULL;
++	if (dom_node_get_owner_document(node, &doc) == DOM_NO_ERR) {
++		dom_node *owner = doc ? (dom_node *)doc : node;
++		dom_node_get_user_data(owner, corestring_dom___ns_key_html_content_data, &html);
++	}
++	dom_node_unref(doc);
++	return html;
++}
++
++dom_node *html_active_element(dom_node *scope)
++{
++	html_content *html = html_node_document(scope);
++	if (!html)
++		return NULL;
++	dom_node *active = dom_node_ref(html_focused_field(html));
++	if (active && !html_node_is_connected(html, active)) {
++		dom_node_unref(active);
++		active = NULL;
++	}
++	/* At each shadow boundary the outer tree sees the host, even for an
++	 * open root. A shadow tree without a focus descendant sees null. */
++	while (active) {
++		dom_node *root = dom_shadow_containing_root(active);
++		if (!root || root == scope) {
++			bool matches = root == scope || (!root && scope == (dom_node *)html->document);
++			dom_node_unref(root);
++			if (matches)
++				return active;
++			dom_node_unref(active);
++			return NULL;
++		}
++		dom_node *host = NULL;
++		dom_shadow_get_host(root, &host);
++		dom_node_unref(root);
++		dom_node_unref(active);
++		active = host;
++	}
++	if (scope == (dom_node *)html->document) {
++		dom_element *root = NULL;
++		dom_document_get_document_element(html->document, &root);
++		if (!root) return NULL;
++		dom_node_get_first_child(root, &active);
++		while (active) {
++			dom_string *name = NULL;
++			dom_node_get_node_name(active, &name);
++			bool body = name && (dom_string_caseless_lwc_isequal(name, corestring_lwc_body) ||
++					     dom_string_caseless_lwc_isequal(name, corestring_lwc_frameset));
++			dom_string_unref(name);
++			if (body) break;
++			dom_node *next = NULL;
++			dom_node_get_next_sibling(active, &next);
++			dom_node_unref(active);
++			active = next;
++		}
++		if (!active) return (dom_node *)root;
++		dom_node_unref(root);
++	}
++	return active;
++}
++
++void html_focus_text_field(dom_node *node, bool focus)
++{
++	html_content *html = html_node_document(node);
++	if (!html || !html->bw || html->reflowing || !html_node_is_connected(html, node))
++		return;
++	if (focus || html->pending_text_focus == node) {
++		dom_node_unref(html->pending_text_focus);
++		html->pending_text_focus = NULL;
++	}
++	if (!focus) {
++		if (html_focused_field(html) == node)
++			html_set_focus(html, HTML_FOCUS_SELF, (union html_focus_owner){.self = true},
++				       true, 0, 0, 0, NULL);
++		return;
++	}
++
++	/* Revealing a control and focusing it in one click runs before the
++	 * scheduled box swap. Wait for its actual displayed widget. */
++	if (html->dom_modified) {
++		html->pending_text_focus = dom_node_ref(node);
++		return;
++	}
++
++	struct box *box = box_for_node(node);
++	if (!box || !box->gadget || !box->style ||
++	    css_computed_visibility(box->style) != CSS_VISIBILITY_VISIBLE)
++		return;
++	struct form_control *control = box->gadget;
++	if (control->type != GADGET_TEXTBOX && control->type != GADGET_TEXTAREA &&
++	    control->type != GADGET_PASSWORD)
++		return;
++	bool disabled;
++	if (!control->data.text.ta || html_focused_field(html) == node ||
++	    dom_element_has_attribute(node, corestring_dom_disabled, &disabled) != DOM_NO_ERR ||
++	    disabled)
++		return;
++	textarea_set_caret(control->data.text.ta, 0);
++}
++
+ /* Documented in html_internal.h */
+ void html_set_focus(html_content *html, html_focus_type focus_type,
+ 		union html_focus_owner focus_owner, bool hide_caret,
+@@ -1734,6 +1845,11 @@
+ 		break;
+ 	}
+ 
++	if (!html->reflowing) {
++		dom_node_unref(html->pending_text_focus);
++		html->pending_text_focus = NULL;
++	}
++	dom_node *old_field = dom_node_ref(html_focused_field(html));
+ 	html->focus_type = focus_type;
+ 	html->focus_owner = focus_owner;
+ 
+@@ -1759,6 +1875,20 @@
+ 
+ 	/* Inform of the content's drag status change */
+ 	content_broadcast((struct content *)html, CONTENT_MSG_CARET, &msg_data);
++	dom_node *new_field = dom_node_ref(html_focused_field(html));
++	if (!html->reflowing && old_field != new_field) {
++		if (old_field) {
++			fire_generic_dom_event(corestring_dom_blur, old_field, false, false);
++			fire_generic_dom_event(corestring_dom_focusout, old_field, true, false);
++		}
++		if (new_field && html_focused_field(html) == new_field) {
++			fire_generic_dom_event(corestring_dom_focus, new_field, false, false);
++			if (html_focused_field(html) == new_field)
++				fire_generic_dom_event(corestring_dom_focusin, new_field, true, false);
++		}
++	}
++	dom_node_unref(old_field);
++	dom_node_unref(new_field);
+ }
+ 
+ /* Documented in html_internal.h */
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -252,6 +252,10 @@
+ CORESTRING_DOM_STRING(error);
+ CORESTRING_DOM_STRING(Escape);
+ CORESTRING_DOM_STRING(focus);
++CORESTRING_DOM_STRING(focusin);
++CORESTRING_DOM_STRING(focusout);
++CORESTRING_DOM_STRING(hidden);
++CORESTRING_DOM_VALUE(until_found, "until-found");
+ CORESTRING_DOM_STRING(frameborder);
+ CORESTRING_DOM_STRING(hashchange);
+ CORESTRING_DOM_STRING(height);
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -121,7 +121,9 @@
+ 	exc = dom_event_create(&evt);
+ 	if (exc != DOM_NO_ERR) return false;
+ 	exc = dom_event_init(evt, type, bubbles, cancelable);
+-	if (dom_string_isequal(type, corestring_dom_click) || dom_string_isequal(type, corestring_dom_input))
++	if (dom_string_isequal(type, corestring_dom_click) || dom_string_isequal(type, corestring_dom_input) ||
++	    dom_string_isequal(type, corestring_dom_focus) || dom_string_isequal(type, corestring_dom_blur) ||
++	    dom_string_isequal(type, corestring_dom_focusin) || dom_string_isequal(type, corestring_dom_focusout))
+ 		dom_event_set_composed(evt, true);
+ 	if (exc != DOM_NO_ERR) {
+ 		dom_event_unref(evt);
+@@ -224,6 +226,7 @@
+ 			(int)dom_string_length(type), dom_string_data(type), target);
+ 
+ 	dom_event_set_composed((dom_event *)evt, true);
++	dom_event_set_is_trusted((dom_event *)evt, true);
+ 	result = fire_dom_event((dom_event *) evt, target);
+ 	dom_event_unref(evt);
+ 	return result;
+@@ -1132,6 +1135,12 @@
+ 	if (html->dom_modified && html->bw && html->had_initial_layout)
+ 		content__reformat(&html->base, false, html->base.available_width,
+ 				html->base.available_height);
++
++	dom_node *pending = html->pending_text_focus;
++	html->pending_text_focus = NULL;
++	if (pending && !html->dom_modified)
++		html_focus_text_field(pending, true);
++	dom_node_unref(pending);
+ }
+ 
+ void html_dom_modified(html_content *html)
+@@ -1382,6 +1391,8 @@
+ 	/* If we're still converting a layout, cancel it */
+ 	guit->misc->schedule(-1, html_dispatch_viewport_resize, html);
+ 	guit->misc->schedule(-1, html_apply_dom_changes, html);
++	dom_node_unref(html->pending_text_focus);
++	html->pending_text_focus = NULL;
+ 	if (html->box_conversion_context != NULL) {
+ 		if (cancel_dom_to_box(html->box_conversion_context) != NSERROR_OK) {
+ 			NSLOG(netsurf, CRITICAL, "WARNING, Unable to cancel conversion context, browser may crash");
+@@ -1540,6 +1551,8 @@
+ 
+ 	guit->misc->schedule(-1, html_dispatch_viewport_resize, htmlc);
+ 	guit->misc->schedule(-1, html_apply_dom_changes, htmlc);
++	dom_node_unref(htmlc->pending_text_focus);
++	htmlc->pending_text_focus = NULL;
+ 	selection_clear(htmlc->sel, false);
+ 
+ 	/* clear the html content reference to the browser window */
+--- a/content/handlers/javascript/duktape/KeyboardEvent.bnd
++++ b/content/handlers/javascript/duktape/KeyboardEvent.bnd
+@@ -7,6 +7,62 @@
+  * Released under the terms of the MIT License,
+  *         http://www.opensource.org/licenses/mit-license
+  */
++
++prologue KeyboardEvent()
++%{
++/* The core receives decoded characters and navigation keys. Only map the
++ * virtual key when it can be recovered from this input. */
++static unsigned keyboard_legacy_code(dom_event *event)
++{
++	bool trusted = false;
++	dom_string *key = NULL;
++	unsigned code = 0;
++	dom_event_get_is_trusted(event, &trusted);
++	if (!trusted || dom_keyboard_event_get_key(event, &key) != DOM_NO_ERR || !key)
++		return 0;
++	const char *s = dom_string_data(key);
++	if (dom_string_byte_length(key) == 1) {
++		unsigned char ch = s[0];
++		if (ch >= 'a' && ch <= 'z')
++			code = ch - 'a' + 'A';
++		else if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ')
++			code = ch;
++	} else {
++		static const struct { const char *name; unsigned code; } keys[] = {
++			{"Backspace", 8}, {"Tab", 9}, {"Enter", 13}, {"Escape", 27},
++			{"PageUp", 33}, {"PageDown", 34}, {"End", 35}, {"Home", 36},
++			{"ArrowLeft", 37}, {"ArrowUp", 38}, {"ArrowRight", 39},
++			{"ArrowDown", 40}, {"Delete", 46}
++		};
++		for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
++			if (!strcmp(s, keys[i].name)) {
++				code = keys[i].code;
++				break;
++			}
++	}
++	dom_string_unref(key);
++	return code;
++}
++%}
++
++getter KeyboardEvent::keyCode()
++%{
++	duk_push_uint(ctx, keyboard_legacy_code(priv->parent.parent.evt));
++	return 1;
++%}
++
++getter KeyboardEvent::which()
++%{
++	duk_push_uint(ctx, keyboard_legacy_code(priv->parent.parent.evt));
++	return 1;
++%}
++
++getter KeyboardEvent::charCode()
++%{
++	/* The native frontend delivers keydown. */
++	duk_push_uint(ctx, 0);
++	return 1;
++%}
+ 
+ init KeyboardEvent (struct dom_keyboard_event *evt::ui_event);
+ 
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -6,7 +6,7 @@
+ 
+ html { display: block; }
+ 
+-head, template { display: none; }
++head, template, [hidden] { display: none; }
+ 
+ body { display: block; margin: 8px; line-height: 1.33; }
+ 

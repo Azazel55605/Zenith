@@ -1,0 +1,26 @@
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -1210,6 +1210,13 @@
+         if (thread->job_count && !thread->in_use && !thread->jobs_scheduled)
+                 thread->jobs_scheduled = guit->misc->schedule(0, dukky_continue_jobs, thread) == NSERROR_OK;
+ }
++static duk_ret_t registry_tree_revision(duk_context *ctx)
++{
++        jsthread *thread = dukky_heap(ctx)->owner;
++        duk_push_number(ctx, thread && thread->document ?
++                (double)dom_document_registry_revision(thread->document) : -1);
++        return 1;
++}
+ static duk_ret_t observer_enable(duk_context *ctx)
+ {
+         jsthread *thread = dukky_heap(ctx)->owner;
+@@ -1354,7 +1361,8 @@
+                 return duk_throw(ctx);
+         duk_push_c_function(ctx, observer_enable, 1);
+         duk_push_c_function(ctx, observer_register_collector, 1);
+-        if (dukky_pcall(ctx, 2, true) != DUK_EXEC_SUCCESS) return duk_throw(ctx);
++        duk_push_c_function(ctx, registry_tree_revision, 0);
++        if (dukky_pcall(ctx, 3, true) != DUK_EXEC_SUCCESS) return duk_throw(ctx);
+         duk_pop(ctx);
+ 	/* ... */
+ 

@@ -1,0 +1,737 @@
+--- /dev/null
++++ b/desktop/history_state.h
+@@ -0,0 +1,16 @@
++#ifndef NETSURF_DESKTOP_HISTORY_STATE_H
++#define NETSURF_DESKTOP_HISTORY_STATE_H
++struct html_content;
++struct browser_window;
++struct hlcache_handle;
++struct nsurl;
++struct nsurl *browser_document_url(struct hlcache_handle *content);
++const char *browser_history_state(struct browser_window *bw, struct html_content *html);
++unsigned browser_history_length(struct browser_window *bw, struct html_content *html);
++nserror browser_history_write(struct browser_window *bw, struct html_content *html,
++		bool replace, const char *state, size_t length, struct nsurl *url);
++void browser_history_commit_document(struct browser_window *bw);
++void browser_history_discard_pending(struct html_content *html);
++void browser_history_set_fragment(struct browser_window *bw, struct nsurl *url);
++void browser_history_traverse(struct browser_window *bw, struct html_content *html, int delta);
++#endif
+--- /dev/null
++++ b/desktop/history_state.inc
+@@ -0,0 +1,170 @@
++static html_content *history_html(hlcache_handle *content)
++{
++	return content && content_get_type(content) == CONTENT_HTML ?
++			(html_content *)hlcache_handle_get_content(content) : NULL;
++}
++
++nsurl *browser_document_url(hlcache_handle *content)
++{
++	html_content *html = history_html(content);
++	return html && html->session_url ? html->session_url : hlcache_handle_get_url(content);
++}
++
++static bool is_loading_document(struct browser_window *bw, html_content *html)
++{
++	return html == history_html(bw->loading_content);
++}
++
++static bool is_active_document(struct browser_window *bw, html_content *html)
++{
++	return html == history_html(bw->current_content);
++}
++
++static void set_document_url(html_content *html, nsurl *url)
++{
++	nsurl *previous = html->session_url;
++	html->session_url = nsurl_ref(url);
++	if (previous) nsurl_unref(previous);
++	html_update_document_base(html);
++}
++
++unsigned browser_history_length(struct browser_window *bw, html_content *html)
++{
++	unsigned count = 0;
++	if (!bw || !bw->history) return 0;
++	struct history_entry *current = bw->history->current;
++	for (struct history_entry *e = current; e; e = e->back) ++count;
++	for (struct history_entry *e = current ? current->forward_pref : NULL; e; e = e->forward_pref) ++count;
++	if (is_loading_document(bw, html) && (bw->history_add || !count)) ++count;
++	for (struct history_entry *e = html->history_pending; e; e = e->next)
++		if (!e->replace_state) ++count;
++	return count;
++}
++
++const char *browser_history_state(struct browser_window *bw, html_content *html)
++{
++	struct history_entry *entry = html->history_last;
++	if (!entry && bw && bw->history) {
++		entry = bw->history->current;
++		if (!entry || (!is_active_document(bw, html) &&
++		    (!is_loading_document(bw, html) || bw->history_add ||
++		     !nsurl_compare(entry->page.url, content_get_url(&html->base), NSURL_COMPLETE & ~NSURL_FRAGMENT))))
++			return NULL;
++	}
++	return entry && entry->page.state ? entry->page.state->bytes : NULL;
++}
++
++void browser_history_discard_pending(html_content *html)
++{
++	while (html->history_pending) {
++		struct history_entry *e = html->history_pending;
++		html->history_pending = e->next;
++		e->next = NULL;
++		browser_window_history__free_entry(e);
++	}
++	html->history_last = NULL;
++	if (html->session_url) nsurl_unref(html->session_url);
++	html->session_url = NULL;
++}
++
++static void apply_history_entry(struct history *history, struct history_entry *e, uint64_t group)
++{
++	struct history_entry *current = history->current;
++	current->page.document_group = group;
++	if (e->replace_state) {
++		history_value_unref(current->page.state);
++		current->page.state = e->page.state;
++		e->page.state = NULL;
++		nsurl_unref(current->page.url);
++		current->page.url = nsurl_ref(e->page.url);
++		if (current->page.frag_id) {
++			lwc_string_unref(current->page.frag_id);
++			current->page.frag_id = NULL;
++		}
++		browser_window_history__free_entry(e);
++	} else {
++		/* Push drops forward history. Keep no stale references in a window's
++		 * history menu: navigation refreshes the frontend's history state. */
++		browser_window_history__free_entry(current->forward);
++		current->forward = current->forward_pref = current->forward_last = e;
++		current->children = 1;
++		e->page.document_group = group;
++		e->back = current;
++		history->current = e;
++	}
++}
++
++void browser_history_commit_document(struct browser_window *bw)
++{
++	html_content *html = history_html(bw->current_content);
++	if (!html || !bw->history || !bw->history->current) return;
++	struct history_entry *e = bw->history->current;
++	if (!nsurl_compare(e->page.url, content_get_url(&html->base), NSURL_SCHEME | NSURL_HOST | NSURL_PORT)) {
++		history_value_unref(e->page.state);
++		e->page.state = NULL;
++		e->page.document_group = 0;
++	}
++	if (!html->history_group) html->history_group = e->page.document_group ? e->page.document_group : ++next_document_group;
++	e->page.document_group = html->history_group;
++	while (html->history_pending) {
++		e = html->history_pending;
++		html->history_pending = e->next;
++		e->next = NULL;
++		apply_history_entry(bw->history, e, html->history_group);
++	}
++	html->history_last = NULL;
++	browser_window_history__layout(bw->history);
++}
++
++nserror browser_history_write(struct browser_window *bw, html_content *html,
++		bool replace, const char *state, size_t length, nsurl *url)
++{
++	if (!bw || !bw->history || (!is_active_document(bw, html) && !is_loading_document(bw, html)))
++		return NSERROR_PERMISSION;
++	nsurl *origin = content_get_url(&html->base);
++	enum nsurl_scheme_type scheme = nsurl_get_scheme_type(origin);
++	if (!nsurl_compare(origin, url, NSURL_SCHEME | NSURL_HOST | NSURL_PORT | NSURL_USERNAME | NSURL_PASSWORD) ||
++	    (scheme != NSURL_SCHEME_HTTP && scheme != NSURL_SCHEME_HTTPS &&
++	     !nsurl_compare(origin, url, NSURL_COMPLETE & ~NSURL_FRAGMENT))) return NSERROR_PERMISSION;
++	struct history_entry *e = calloc(1, sizeof(*e));
++	if (!e) return NSERROR_NOMEM;
++	e->page.title = strdup(html->base.title ? html->base.title : nsurl_access(url));
++	e->page.url = nsurl_ref(url);
++	e->page.state = history_value_new(state, length);
++	if (!e->page.state || !e->page.title) {
++		browser_window_history__free_entry(e);
++		return NSERROR_NOMEM;
++	}
++	e->replace_state = replace;
++	if (html->history_last) html->history_last->next = e;
++	else html->history_pending = e;
++	html->history_last = e;
++	set_document_url(html, url);
++	if (is_active_document(bw, html)) {
++		browser_history_commit_document(bw);
++		if (bw->frag_id) {lwc_string_unref(bw->frag_id); bw->frag_id = NULL;}
++		browser_window_refresh_url_bar(bw);
++	}
++	return NSERROR_OK;
++}
++
++void browser_history_traverse(struct browser_window *bw, html_content *html, int delta)
++{
++	if (!bw || !is_active_document(bw, html) || !bw->history) return;
++	if (delta == 0) {browser_window_reload(bw, false);return;}
++	struct history_entry *e = bw->history->current;
++	while (e && delta < 0) {e = e->back; ++delta;}
++	while (e && delta > 0) {e = e->forward_pref; --delta;}
++	if (e) browser_window_history_go(bw, e, false);
++}
++
++void browser_history_set_fragment(struct browser_window *bw, nsurl *url)
++{
++	html_content *html = history_html(bw->current_content);
++	if (!html || !bw->history || !bw->history->current) return;
++	struct history_entry *entry = bw->history->current;
++	entry->page.document_group = html->history_group;
++	nsurl_unref(entry->page.url);
++	entry->page.url = nsurl_ref(url);
++	set_document_url(html, url);
++}
+--- a/desktop/browser_private.h
++++ b/desktop/browser_private.h
+@@ -38,6 +38,8 @@
+  * history entry page information
+  */
+ struct history_page {
++	struct history_value *state;
++	uint64_t document_group;
+ 	struct nsurl *url;    /**< Page URL, never NULL. */
+ 	lwc_string *frag_id; /** Fragment identifier, or NULL. */
+ 	char *title;  /**< Page title, never NULL. */
+@@ -50,6 +52,7 @@
+  * A node in the history tree.
+  */
+ struct history_entry {
++	bool replace_state;
+ 	struct history_page page;
+ 	struct history_entry *back;  /**< Parent. */
+ 	struct history_entry *next;  /**< Next sibling. */
+--- a/desktop/browser_history.c
++++ b/desktop/browser_history.c
+@@ -43,6 +43,51 @@
+ #include "desktop/browser_private.h"
+ #include "desktop/local_history_private.h"
+ #include "desktop/browser_history.h"
++#include "desktop/history_state.h"
++#include "content/handlers/html/private.h"
++#include "content/handlers/javascript/js.h"
++
++/* Same-document traversal is part of the window's ordinary history tree.
++ * Page-owned pending entries cover scripts executed before CONTENT_MSG_READY. */
++#define HISTORY_STATE_SIZE (64u * 1024u)
++#define HISTORY_TOTAL_SIZE (4u * 1024u * 1024u)
++#define HISTORY_STATE_COUNT 2048u
++
++struct history_value {
++	unsigned refs;
++	size_t size;
++	char bytes[];
++};
++
++static size_t retained_state_bytes;
++static unsigned retained_states;
++static uint64_t next_document_group;
++
++static struct history_value *history_value_new(const char *text, size_t size)
++{
++	if (size > HISTORY_STATE_SIZE || size > HISTORY_TOTAL_SIZE - retained_state_bytes ||
++	    retained_states >= HISTORY_STATE_COUNT) return NULL;
++	struct history_value *s = malloc(sizeof(*s) + size + 1);
++	if (!s) return NULL;
++	s->refs = 1;
++	s->size = size;
++	memcpy(s->bytes, text, size);
++	s->bytes[size] = 0;
++	retained_state_bytes += size;
++	retained_states++;
++	return s;
++}
++
++static void history_value_unref(struct history_value *s)
++{
++	if (s && --s->refs == 0) {
++		retained_state_bytes -= s->size;
++		retained_states--;
++		free(s);
++	}
++}
++
++
+ 
+ /**
+  * Clone a history entry
+@@ -157,6 +202,9 @@
+ 		history->current = new_entry;
+ 	}
+ 
++	new_entry->page.document_group = entry->page.document_group;
++	new_entry->page.state = entry->page.state;
++	if (new_entry->page.state) new_entry->page.state->refs++;
+ 	return new_entry;
+ }
+ 
+@@ -170,6 +218,7 @@
+ 	if (entry != NULL) {
+ 		browser_window_history__free_entry(entry->forward);
+ 		browser_window_history__free_entry(entry->next);
++		history_value_unref(entry->page.state);
+ 
+ 		nsurl_unref(entry->page.url);
+ 		if (entry->page.frag_id) {
+@@ -293,6 +342,8 @@
+ 
+ 
+ /* exported interface documented in desktop/browser_history.h */
++#include "desktop/history_state.inc"
++
+ nserror browser_window_history_create(struct browser_window *bw)
+ {
+ 	struct history *history;
+@@ -364,7 +415,7 @@
+ 
+ 	history = bw->history;
+ 
+-	entry = malloc(sizeof *entry);
++	entry = calloc(1, sizeof *entry);
+ 	if (entry == NULL) {
+ 		return NSERROR_NOMEM;
+ 	}
+@@ -630,6 +681,16 @@
+ 			browser_window_history_update(bw, bw->current_content);
+ 		}
+ 		history->current = entry;
++		html_content *html = history_html(bw->current_content);
++		if (html && html->history_group && html->history_group == entry->page.document_group) {
++			set_document_url(html, url);
++			if (bw->frag_id) lwc_string_unref(bw->frag_id);
++			bw->frag_id = nsurl_get_component(url, NSURL_FRAGMENT);
++			browser_window_refresh_url_bar(bw);
++			if (html->jsthread) js_fire_event(html->jsthread, "popstate", html->document, NULL);
++			nsurl_unref(url);
++			return NSERROR_OK;
++		}
+ 		error = browser_window_navigate(bw, url, NULL,
+ 				BW_NAVIGATE_NO_TERMINAL_HISTORY_UPDATE,
+ 				NULL, NULL, NULL);
+--- a/desktop/browser_window.c
++++ b/desktop/browser_window.c
+@@ -62,6 +62,7 @@
+ #include "desktop/hotlist.h"
+ #include "desktop/knockout.h"
+ #include "desktop/browser_history.h"
++#include "desktop/history_state.h"
+ #include "desktop/theme.h"
+ 
+ #ifdef WITH_THEME_INSTALL
+@@ -889,6 +890,7 @@
+ 		 */
+ 		browser_window_history_add(bw, bw->current_content, bw->frag_id);
+ 	}
++	if (!bw->internal_nav) browser_history_commit_document(bw);
+ 
+ 	browser_window_remove_caret(bw, false);
+ 
+@@ -3265,7 +3267,7 @@
+ 		if (bw->internal_nav) {
+ 			url = bw->loading_parameters.url;
+ 		} else {
+-			url = hlcache_handle_get_url(bw->current_content);
++			url = browser_document_url(bw->current_content);
+ 		}
+ 		ret = browser_window_refresh_url_bar_internal(bw, url);
+ 	} else {
+@@ -3273,7 +3275,7 @@
+ 		if (bw->internal_nav) {
+ 			url = bw->loading_parameters.url;
+ 		} else {
+-			url = hlcache_handle_get_url(bw->current_content);
++			url = browser_document_url(bw->current_content);
+ 		}
+ 		ret = nsurl_refragment(
+ 				       url,
+@@ -3423,17 +3425,14 @@
+ 		    (hlcache_handle_get_url(bw->current_content) != NULL)) {
+ 			same_url = nsurl_compare(
+ 				url,
+-				hlcache_handle_get_url(bw->current_content),
++				browser_document_url(bw->current_content),
+ 				NSURL_COMPLETE);
+ 		}
+ 
+ 		/* if we're simply moving to another ID on the same page,
+ 		 * don't bother to fetch, just update the window.
+ 		 */
+-		if ((same_url) &&
+-		    (fetch_is_post == false) &&
+-		    (nsurl_has_component(url, NSURL_QUERY) == false)) {
+-			nsurl_unref(url);
++		if (same_url && !fetch_is_post) {
+ 
+ 			if (referrer != NULL) {
+ 				nsurl_unref(referrer);
+@@ -3444,6 +3443,8 @@
+ 							   bw->current_content,
+ 							   bw->frag_id);
+ 			}
++			browser_history_set_fragment(bw, url);
++			nsurl_unref(url);
+ 
+ 			browser_window_update(bw, false);
+ 
+@@ -3908,7 +3909,7 @@
+ 	assert(bw != NULL);
+ 
+ 	if (bw->current_content != NULL) {
+-		return hlcache_handle_get_url(bw->current_content);
++		return browser_document_url(bw->current_content);
+ 
+ 	} else if (bw->loading_content != NULL) {
+ 		/* TODO: should we return this? */
+@@ -4175,7 +4176,7 @@
+ 
+ 	content_invalidate_reuse_data(bw->current_content);
+ 
+-	reload_url = hlcache_handle_get_url(bw->current_content);
++	reload_url = browser_document_url(bw->current_content);
+ 
+ 	return browser_window_navigate(bw,
+ 				       reload_url,
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -32,6 +32,8 @@
+ #include "content/handlers/html/html.h"
+ 
+ 
++struct html_content;
++void html_update_document_base(struct html_content *html);
+ struct gui_layout_table;
+ struct scrollbar_msg_data;
+ struct content_redraw_data;
+@@ -110,6 +112,9 @@
+ 
+ 	/** Base URL (may be a copy of content->url). */
+ 	struct nsurl *base_url;
++	struct nsurl *session_url;
++	struct history_entry *history_pending, *history_last;
++	uint64_t history_group;
+ 	dom_node *base_element; /* first connected HTML base with an href */
+ 	/** Base target */
+ 	char *base_target;
+--- a/content/handlers/html/dom_event.c
++++ b/content/handlers/html/dom_event.c
+@@ -48,12 +48,12 @@
+ /* All relative resources and hyperlink properties use the first base[href]
+  * in document order. The fallback is the document URL, including when CSP
+  * rejects the first base. A detached base no longer influences navigation. */
+-static void html_update_document_base(html_content *html)
++void html_update_document_base(html_content *html)
+ {
+ 	dom_nodelist *bases = NULL;
+ 	if (!html->document || dom_document_get_elements_by_tag_name(html->document,
+ 			corestring_dom_base, &bases) != DOM_NO_ERR || !bases) return;
+-	nsurl *document_url = content_get_url(&html->base);
++	nsurl *document_url = html->session_url ? html->session_url : content_get_url(&html->base);
+ 	nsurl *base = nsurl_ref(document_url);
+ 	dom_node *first = NULL;
+ 	for (uint32_t index = 0; ; ++index) {
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -43,6 +43,7 @@
+ #include "utils/ascii.h"
+ #include "netsurf/content.h"
+ #include "netsurf/browser_window.h"
++#include "desktop/history_state.h"
+ #include "desktop/frames.h"
+ #include "netsurf/utf8.h"
+ #include "netsurf/keypress.h"
+@@ -1340,6 +1341,7 @@
+ {
+ 	html_content *html = (html_content *) c;
+ 	struct form *f, *g;
++	browser_history_discard_pending(html);
+ 
+ 	NSLOG(netsurf, INFO, "content %p", c);
+ 
+--- a/content/handlers/javascript/duktape/Document.bnd
++++ b/content/handlers/javascript/duktape/Document.bnd
+@@ -28,7 +28,7 @@
+ static int document_url(duk_context *ctx, dom_node *node)
+ {
+ 	struct html_content *html = document_content(node);
+-	nsurl *url = html ? content_get_url(&html->base) : NULL;
++	nsurl *url = html ? (html->session_url ? html->session_url : content_get_url(&html->base)) : NULL;
+ 	duk_push_string(ctx, url ? nsurl_access(url) : "about:blank");
+ 	return 1;
+ }
+--- a/content/handlers/javascript/duktape/Location.bnd
++++ b/content/handlers/javascript/duktape/Location.bnd
+@@ -16,6 +16,18 @@
+ prologue Location()
+ %{
+ #include "netsurf/browser_window.h"
++
++#include "html/private.h"
++
++static nsurl *location_current_url(duk_context *ctx, nsurl *fallback)
++{
++	duk_push_global_object(ctx);
++	duk_get_prop_string(ctx, -1, PRIVATE_MAGIC);
++	window_private_t *window = duk_get_pointer(ctx, -1);
++	duk_pop_2(ctx);
++	return window && !window->closed_down && window->htmlc && window->htmlc->session_url ?
++		window->htmlc->session_url : fallback;
++}
+ 
+ static duk_ret_t location_navigate(duk_context *ctx, nsurl *source, enum browser_window_nav_flags flags)
+ {
+@@ -72,12 +84,12 @@
+ 
+ method Location::assign()
+ %{
+-	return location_navigate(ctx, priv->url, BW_NAVIGATE_HISTORY);
++	return location_navigate(ctx, location_current_url(ctx, priv->url), BW_NAVIGATE_HISTORY);
+ %}
+ 
+ method Location::replace()
+ %{
+-	return location_navigate(ctx, priv->url, BW_NAVIGATE_NONE);
++	return location_navigate(ctx, location_current_url(ctx, priv->url), BW_NAVIGATE_NONE);
+ %}
+ 
+ getter Location::href()
+@@ -85,7 +97,7 @@
+ 	char *url_s = NULL;
+ 	size_t url_l;
+ 
+-	nsurl_get(priv->url, NSURL_COMPLETE, &url_s, &url_l);
++	nsurl_get(location_current_url(ctx, priv->url), NSURL_WITH_FRAGMENT, &url_s, &url_l);
+ 	if (url_s == NULL) {
+ 		return 0;
+ 	}
+@@ -101,7 +113,7 @@
+ 
+ setter Location::href()
+ %{
+-	return location_navigate(ctx, priv->url, BW_NAVIGATE_HISTORY);
++	return location_navigate(ctx, location_current_url(ctx, priv->url), BW_NAVIGATE_HISTORY);
+ %}
+ 
+ getter Location::origin()
+@@ -109,7 +121,7 @@
+ 	char *url_s = NULL;
+ 	size_t url_l;
+ 
+-	nsurl_get(priv->url, NSURL_SCHEME | NSURL_HOST | NSURL_PORT, &url_s, &url_l);
++	nsurl_get(location_current_url(ctx, priv->url), NSURL_SCHEME | NSURL_HOST | NSURL_PORT, &url_s, &url_l);
+ 
+ 	/* if url_s is NULL duk_push_lstring pushes an empty string
+ 	 * which is correct for this API
+@@ -128,7 +140,7 @@
+ 	char *url_s = NULL;
+ 	size_t url_l;
+ 
+-	nsurl_get(priv->url, NSURL_SCHEME, &url_s, &url_l);
++	nsurl_get(location_current_url(ctx, priv->url), NSURL_SCHEME, &url_s, &url_l);
+ 
+ 	/* if url_s is NULL duk_push_lstring pushes an empty string
+ 	 * which is correct for this API
+@@ -148,7 +160,7 @@
+ 	char *url_s = NULL;
+ 	size_t url_l;
+ 
+-	nsurl_get(priv->url, NSURL_USERNAME, &url_s, &url_l);
++	nsurl_get(location_current_url(ctx, priv->url), NSURL_USERNAME, &url_s, &url_l);
+ 
+ 	/* if url_s is NULL duk_push_lstring pushes an empty string
+ 	 * which is correct for this API
+@@ -168,7 +180,7 @@
+ 	char *url_s = NULL;
+ 	size_t url_l;
+ 
+-	nsurl_get(priv->url, NSURL_PASSWORD, &url_s, &url_l);
++	nsurl_get(location_current_url(ctx, priv->url), NSURL_PASSWORD, &url_s, &url_l);
+ 
+ 	/* if url_s is NULL duk_push_lstring pushes an empty string
+ 	 * which is correct for this API
+@@ -188,7 +200,7 @@
+ 	char *url_s = NULL;
+ 	size_t url_l;
+ 
+-	nsurl_get(priv->url, NSURL_HOST, &url_s, &url_l);
++	nsurl_get(location_current_url(ctx, priv->url), NSURL_HOST, &url_s, &url_l);
+ 
+ 	/* if url_s is NULL duk_push_lstring pushes an empty string
+ 	 * which is correct for this API
+@@ -208,7 +220,7 @@
+ 	char *url_s = NULL;
+ 	size_t url_l;
+ 
+-	nsurl_get(priv->url, NSURL_HOST, &url_s, &url_l);
++	nsurl_get(location_current_url(ctx, priv->url), NSURL_HOST, &url_s, &url_l);
+ 
+ 	/* if url_s is NULL duk_push_lstring pushes an empty string
+ 	 * which is correct for this API
+@@ -229,7 +241,7 @@
+ 	char *url_s = NULL;
+ 	size_t url_l;
+ 
+-	nsurl_get(priv->url, NSURL_PORT, &url_s, &url_l);
++	nsurl_get(location_current_url(ctx, priv->url), NSURL_PORT, &url_s, &url_l);
+ 
+ 	/* if url_s is NULL duk_push_lstring pushes an empty string
+ 	 * which is correct for this API
+@@ -249,7 +261,7 @@
+ 	char *url_s = NULL;
+ 	size_t url_l;
+ 
+-	nsurl_get(priv->url, NSURL_PATH, &url_s, &url_l);
++	nsurl_get(location_current_url(ctx, priv->url), NSURL_PATH, &url_s, &url_l);
+ 
+ 	/* if url_s is NULL duk_push_lstring pushes an empty string
+ 	 * which is correct for this API
+@@ -266,41 +278,27 @@
+ 
+ getter Location::search()
+ %{
+-	char *url_s = NULL;
+-	size_t url_l;
+-
+-	nsurl_get(priv->url, NSURL_QUERY, &url_s, &url_l);
+-
+-	/* if url_s is NULL duk_push_lstring pushes an empty string
+-	 * which is correct for this API
+-	 */
+-	duk_push_lstring(ctx, url_s, url_l);
+-
+-	if (url_s != NULL) {
+-		free(url_s);
+-	}
+-
++	lwc_string *part = nsurl_get_component(location_current_url(ctx, priv->url), NSURL_QUERY);
++	if (part && lwc_string_length(part)) {
++		duk_push_string(ctx, "?");
++		duk_push_lstring(ctx, lwc_string_data(part), lwc_string_length(part));
++		duk_concat(ctx, 2);
++	} else duk_push_string(ctx, "");
++	if (part) lwc_string_unref(part);
+ 	return 1;
+ %}
+ 
+ 
+ getter Location::hash()
+ %{
+-	char *url_s = NULL;
+-	size_t url_l;
+-
+-	nsurl_get(priv->url, NSURL_FRAGMENT, &url_s, &url_l);
+-
+-	/* if url_s is NULL duk_push_lstring pushes an empty string
+-	 * which is correct for this API
+-	 */
+-	duk_push_lstring(ctx, url_s, url_l);
+-
+-	if (url_s != NULL) {
+-		free(url_s);
+-	}
+-
+-	return 1;
+-%}
+-
+-
++	lwc_string *part = nsurl_get_component(location_current_url(ctx, priv->url), NSURL_FRAGMENT);
++	if (part && lwc_string_length(part)) {
++		duk_push_string(ctx, "#");
++		duk_push_lstring(ctx, lwc_string_data(part), lwc_string_length(part));
++		duk_concat(ctx, 2);
++	} else duk_push_string(ctx, "");
++	if (part) lwc_string_unref(part);
++	return 1;
++%}
++
++
+--- a/content/handlers/javascript/duktape/Window.bnd
++++ b/content/handlers/javascript/duktape/Window.bnd
+@@ -29,6 +29,45 @@
+ #include "netsurf/inttypes.h"
+ 
+ #include "content/handlers/javascript/duktape/window_fetch.inc"
++
++#include "desktop/history_state.h"
++
++static duk_ret_t window_history_access(duk_context *ctx)
++{
++	window_private_t *w = page_fetch_window(ctx);
++	int action = duk_require_int(ctx, 0);
++	if (action == 5) {
++		duk_require_function(ctx, 1);
++		duk_dup(ctx, 1);
++		duk_put_global_string(ctx, MAGIC(HistoryPop));
++		return 0;
++	}
++	if (!w || !w->htmlc || !w->win || w->closed_down) return DUK_RET_TYPE_ERROR;
++	if (action == 0) {
++		const char *s = browser_history_state(w->win, w->htmlc);
++		if (s) duk_push_string(ctx, s); else duk_push_null(ctx);
++	} else if (action == 3) {
++		duk_push_uint(ctx, browser_history_length(w->win, w->htmlc));
++	} else if (action == 4) {
++		browser_history_traverse(w->win, w->htmlc, duk_require_int(ctx, 1));
++		return 0;
++	} else if (action == 1 || action == 2) {
++		duk_size_t length;
++		const char *state = duk_require_lstring(ctx, 1, &length);
++		nsurl *url = NULL;
++		if (duk_is_null_or_undefined(ctx, 2)) {
++			url = nsurl_ref(w->htmlc->session_url ? w->htmlc->session_url : content_get_url(&w->htmlc->base));
++		} else {
++			duk_size_t size;
++			const char *text = dukky_utf8_argument(ctx, 2, &size);
++			if (size == strlen(text)) nsurl_join(w->htmlc->base_url, text, &url);
++		}
++		nserror res = url ? browser_history_write(w->win, w->htmlc, action == 2, state, length, url) : NSERROR_PERMISSION;
++		if (url) nsurl_unref(url);
++		duk_push_string(ctx, res == NSERROR_OK ? "ok" : res == NSERROR_PERMISSION ? "security" : "quota");
++	} else return DUK_RET_RANGE_ERROR;
++	return 1;
++}
+ 
+ #include <nsutils/time.h>
+ 
+@@ -446,6 +485,8 @@
+ 	duk_push_c_function(ctx, page_fetch_encode, 1);
+ 	duk_put_prop_index(ctx, -2, 4);
+ 	duk_put_prop_string(ctx, 0, "__nebulaFetchBinding");
++	duk_push_c_function(ctx, window_history_access, DUK_VARARGS);
++	duk_put_prop_string(ctx, 0, "__nebulaHistory");
+ 	NSLOG(netsurf, DEEPDEBUG, "win=%p htmlc=%p", priv->win, priv->htmlc);
+ 
+ 	NSLOG(netsurf, DEEPDEBUG,
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -2355,13 +2355,21 @@
+ 		/* Swallow non-Window-targetted events quietly */
+ 		return true;
+ 
+-	if (strcmp(type, "resize") == 0) {
++	if (strcmp(type, "resize") == 0 || strcmp(type, "popstate") == 0) {
+                 dom_string *name;
+-                if (dom_string_create((const uint8_t *)"resize", 6, &name) != DOM_NO_ERR) return false;
++                if (dom_string_create((const uint8_t *)type, strlen(type), &name) != DOM_NO_ERR) return false;
+                 if (dom_event_create(&evt) == DOM_NO_ERR) {
+                         if (dom_event_init(evt, name, false, false) == DOM_NO_ERR) {
+                                 bool success;
+                                 dukky_enter_thread(thread);
++                                if (strcmp(type, "popstate") == 0) {
++                                        duk_get_global_string(CTX, MAGIC(HistoryPop));
++                                        if (duk_is_function(CTX, -1)) {
++                                                dukky_push_event(CTX, evt);
++                                                if (dukky_pcall(CTX, 1, true) != 0) dukky_dump_error(CTX);
++                                        }
++                                        duk_pop(CTX);
++                                }
+                                 dom_event_target_dispatch_event(thread->window_target, evt, &success);
+                                 js_event_cleanup(thread, evt);
+                                 dukky_leave_thread(thread);

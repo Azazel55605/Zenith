@@ -1,0 +1,211 @@
+--- a/content/handlers/javascript/WebIDL/dom.idl
++++ b/content/handlers/javascript/WebIDL/dom.idl
+@@ -350,7 +350,7 @@
+ };
+ 
+ [Exposed=Window]
+-interface Attr {
++interface Attr : Node {
+   readonly attribute DOMString? namespaceURI;
+   readonly attribute DOMString? prefix;
+   readonly attribute DOMString localName;
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -527,7 +527,9 @@
+ 		duk_push_string(ctx, PROTO_NAME(PROCESSINGINSTRUCTION));
+ 		break;
+ 	case DOM_ATTRIBUTE_NODE:
+-		case DOM_DOCUMENT_TYPE_NODE:
++		duk_push_string(ctx, PROTO_NAME(ATTR));
++		break;
++	case DOM_DOCUMENT_TYPE_NODE:
+ 	case DOM_NOTATION_NODE:
+ 	case DOM_ENTITY_REFERENCE_NODE:
+ 	case DOM_ENTITY_NODE:
+@@ -1226,6 +1228,52 @@
+ }
+ 
+ #include "trusted_input.inc"
++
++duk_ret_t dukky_attr_value(duk_context *ctx, dom_node *node, bool write)
++{
++	dom_string *value = NULL;
++	if (!write) {
++		if (dom_attr_get_value(node, &value) != DOM_NO_ERR || !value) return 0;
++		dukky_push_dom_string(ctx, value);
++		dom_string_unref(value);
++		return 1;
++	}
++	dom_element *owner = NULL;
++	dom_attr_get_owner_element(node, &owner);
++	if (owner) {
++		dom_string *name = NULL;
++		dom_attr_get_name(node, &name);
++		if (!name) { dom_node_unref(owner); return 0; }
++		dukky_push_node(ctx, (dom_node *)owner);
++		dom_node_unref(owner);
++		dukky_push_dom_string(ctx, name);
++		dom_string_unref(name);
++		duk_size_t size;
++		const char *key = dukky_utf8_argument(ctx, -1, &size);
++		dukky_trusted_attribute(ctx, (dom_node *)owner, key, size, 0);
++	}
++	duk_size_t size;
++	const char *bytes = dukky_utf8_argument(ctx, 0, &size);
++	if (dom_string_create((const uint8_t *)bytes, size, &value) != DOM_NO_ERR) return DUK_RET_ERROR;
++	dom_exception err;
++	dom_attr_get_owner_element(node, &owner);
++	if (owner) {
++		dom_string *name = NULL, *ns = NULL;
++		err = dom_attr_get_name(node, &name);
++		if (err == DOM_NO_ERR) err = dom_node_get_namespace(node, &ns);
++		if (err == DOM_NO_ERR)
++			err = ns ? dom_element_set_attribute_ns(owner, ns, name, value) :
++				   dom_element_set_attribute(owner, name, value);
++		dom_string_unref(name);
++		dom_string_unref(ns);
++		dom_node_unref(owner);
++	} else {
++		err = dom_attr_set_value(node, value);
++	}
++	dom_string_unref(value);
++	return err == DOM_NO_ERR ? 0 : DUK_RET_ERROR;
++}
++
+ 
+ struct dukky_document { void *win; void *doc; };
+ 
+--- a/content/handlers/javascript/duktape/netsurf.bnd
++++ b/content/handlers/javascript/duktape/netsurf.bnd
+@@ -378,6 +378,99 @@
+ 
+ init CharacterData(struct dom_node_character_data *character_data::node);
+ init DocumentFragment(struct dom_document *document::node);
++init Attr(struct dom_attr *attr::node);
++
++getter Attr::name()
++%{
++	dom_string *name = NULL;
++	dom_attr_get_name(priv->parent.node, &name);
++	if (!name) return 0;
++	dukky_push_dom_string(ctx, name);
++	dom_string_unref(name);
++	return 1;
++%}
++
++getter Attr::specified()
++%{
++	duk_push_true(ctx);
++	return 1;
++%}
++
++getter Attr::ownerElement()
++%{
++	dom_element *owner = NULL;
++	dom_attr_get_owner_element(priv->parent.node, &owner);
++	if (owner) {
++		dukky_push_node(ctx, (dom_node *)owner);
++		dom_node_unref(owner);
++	} else duk_push_null(ctx);
++	return 1;
++%}
++
++getter Attr::namespaceURI()
++%{
++	dom_string *value = NULL;
++	dom_node_get_namespace(priv->parent.node, &value);
++	if (value) {
++		dukky_push_dom_string(ctx, value);
++		dom_string_unref(value);
++	} else duk_push_null(ctx);
++	return 1;
++%}
++
++getter Attr::prefix()
++%{
++	dom_string *value = NULL;
++	dom_node_get_prefix(priv->parent.node, &value);
++	if (value) {
++		dukky_push_dom_string(ctx, value);
++		dom_string_unref(value);
++	} else duk_push_null(ctx);
++	return 1;
++%}
++
++getter Attr::localName()
++%{
++	dom_string *value = NULL;
++	dom_node_get_local_name(priv->parent.node, &value);
++	if (!value) dom_attr_get_name(priv->parent.node, &value);
++	if (value) {
++		dukky_push_dom_string(ctx, value);
++		dom_string_unref(value);
++	} else duk_push_null(ctx);
++	return 1;
++%}
++
++getter Attr::value()
++%{
++	return dukky_attr_value(ctx, priv->parent.node, false);
++%}
++
++setter Attr::value()
++%{
++	return dukky_attr_value(ctx, priv->parent.node, true);
++%}
++
++getter Attr::nodeValue()
++%{
++	return dukky_attr_value(ctx, priv->parent.node, false);
++%}
++
++setter Attr::nodeValue()
++%{
++	return dukky_attr_value(ctx, priv->parent.node, true);
++%}
++
++getter Attr::textContent()
++%{
++	return dukky_attr_value(ctx, priv->parent.node, false);
++%}
++
++setter Attr::textContent()
++%{
++	return dukky_attr_value(ctx, priv->parent.node, true);
++%}
++
+ init DocumentType(struct dom_document *document::node);
+ 
+ init PropertyNodeList(struct dom_nodelist *nodes);
+--- a/content/handlers/javascript/duktape/dukky.h
++++ b/content/handlers/javascript/duktape/dukky.h
+@@ -29,6 +29,7 @@
+ enum dukky_trusted_kind { DUKKY_TRUSTED_HTML, DUKKY_TRUSTED_SCRIPT, DUKKY_TRUSTED_URL };
+ void dukky_trusted_input(duk_context *ctx, duk_idx_t index, enum dukky_trusted_kind kind, const char *sink);
+ bool dukky_html_tag(dom_node *node, const char *tag);
++duk_ret_t dukky_attr_value(duk_context *ctx, dom_node *node, bool write);
+ void dukky_trusted_attribute(duk_context *ctx, dom_node *node, const char *attr, size_t length, duk_idx_t index);
+ void dukky_trusted_script_field(duk_context *ctx, dom_node *node, duk_idx_t index, enum dukky_trusted_kind kind, const char *sink);
+ void dukky_push_dom_string(duk_context *ctx, const dom_string *str);
+--- a/content/handlers/javascript/duktape/Node.bnd
++++ b/content/handlers/javascript/duktape/Node.bnd
+@@ -254,6 +254,9 @@
+ 
+ setter Node::nodeValue()
+ %{
++	dom_node_type type;
++	if (dom_node_get_node_type(priv->node, &type) == DOM_NO_ERR && type == DOM_ATTRIBUTE_NODE)
++		return dukky_attr_value(ctx, priv->node, true);
+ 	dom_exception exc;
+ 	dom_string *content;
+ 	duk_size_t slen;
+@@ -286,6 +289,9 @@
+ 
+ setter Node::textContent()
+ %{
++	dom_node_type type;
++	if (dom_node_get_node_type(priv->node, &type) == DOM_NO_ERR && type == DOM_ATTRIBUTE_NODE)
++		return dukky_attr_value(ctx, priv->node, true);
+ 	if (dukky_html_tag(priv->node, "script"))
+ 		dukky_trusted_script_field(ctx, priv->node, 0, DUKKY_TRUSTED_SCRIPT, "HTMLScriptElement textContent");
+ 	dom_exception exc;

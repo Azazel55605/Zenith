@@ -1,0 +1,275 @@
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -88,7 +88,12 @@
+ 	REPLACE_DIM = 1 << 9,	/* replaced element has given dimensions */
+ 	IFRAME      = 1 << 10,	/* box contains an iframe */
+ 	CONVERT_CHILDREN = 1 << 11,  /* wanted children converting */
+-	IS_REPLACED = 1 << 12	/* box is a replaced element */
++	IS_REPLACED = 1 << 12,
++	DETAILS_CONTAINER = 1 << 13,
++	DETAILS_CLOSED = 1 << 14,
++	DETAILS_HAS_SUMMARY = 1 << 15,
++	DETAILS_PRIMARY_SUMMARY = 1 << 16,
++	DETAILS_DEFAULT_SUMMARY = 1 << 17
+ } box_flags;
+ 
+ 
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -81,6 +81,7 @@
+ struct box_construct_props {
+ 	/** Style from which to inherit, or NULL if none */
+ 	const css_computed_style *parent_style;
++	struct box *direct_parent;
+ 	/** Current link target, or NULL if none */
+ 	struct nsurl *href;
+ 	/** Current frame target, or NULL if none */
+@@ -186,6 +187,7 @@
+ 			parent_box = box_for_node(parent_node);
+ 
+ 			if (parent_box != NULL) {
++				if (current_node == n) props->direct_parent = parent_box;
+ 				props->parent_style = parent_box->style;
+ 				props->href = parent_box->href;
+ 				props->target = parent_box->target;
+@@ -240,6 +242,7 @@
+ 	/* Compute current inline container, if any */
+ 	if (props->containing_block != NULL &&
+ 			props->containing_block->last != NULL &&
++			!(props->containing_block->last->flags & DETAILS_DEFAULT_SUMMARY) &&
+ 			props->containing_block->last->type ==
+ 				BOX_INLINE_CONTAINER)
+ 		props->inline_container = props->containing_block->last;
+@@ -399,6 +402,11 @@
+ 	/** \todo marker content (list-style-type) */
+ 	switch (list_style_type) {
+ 	case CSS_LIST_STYLE_TYPE_DISC:
++		if ((box->flags & DETAILS_PRIMARY_SUMMARY) && parent && (parent->flags & DETAILS_CONTAINER)) {
++			marker->text = (parent->flags & DETAILS_CLOSED) ? "+" : "-";
++			marker->length = 1;
++			break;
++		}
+ 		/* 2022 BULLET */
+ 		marker->text = (char *) "\342\200\242";
+ 		marker->length = 3;
+@@ -511,6 +519,19 @@
+ 		nscss_invalidate_style(ctx->n);
+ 	}
+ 	box_extract_properties(ctx->n, &props);
++	bool primary_summary = false;
++	if (props.direct_parent && (props.direct_parent->flags & DETAILS_CONTAINER)) {
++		dom_html_element_type tag;
++		if (!(props.direct_parent->flags & DETAILS_HAS_SUMMARY) &&
++				dom_html_element_get_tag_type(ctx->n, &tag) == DOM_NO_ERR &&
++				tag == DOM_HTML_ELEMENT_TYPE_SUMMARY) {
++			props.direct_parent->flags |= DETAILS_HAS_SUMMARY;
++			primary_summary = true;
++		} else if (props.direct_parent->flags & DETAILS_CLOSED) {
++			*convert_children = false;
++			return true;
++		}
++	}
+ 
+ 	if (props.containing_block != NULL) {
+ 		/* In case the containing block is a pre block, we clear
+@@ -567,6 +588,8 @@
+ 			ctx->bctx);
+ 	if (box == NULL)
+ 		return false;
++
++	if (primary_summary) box->flags |= DETAILS_PRIMARY_SUMMARY;
+ 
+ 	/* If this is the root box, add it to the context */
+ 	if (props.node_is_root)
+@@ -1026,6 +1049,7 @@
+ 	assert(ctx->n != NULL);
+ 
+ 	box_extract_properties(ctx->n, &props);
++	if (props.direct_parent && (props.direct_parent->flags & DETAILS_CLOSED)) return true;
+ 
+ 	assert(props.containing_block != NULL);
+ 
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -55,6 +55,44 @@
+ 
+ 
+ static const content_type image_types = CONTENT_IMAGE;
++
++/* Generate only the fallback label. Scripts and selectors continue to see
++ * exactly the children that were present in the document. */
++static bool box_details(dom_node *node, html_content *html, struct box *box)
++{
++	bool open;
++	if (dom_element_has_attribute(node, corestring_dom_open, &open) != DOM_NO_ERR) return false;
++	box->flags |= DETAILS_CONTAINER;
++	if (!open) box->flags |= DETAILS_CLOSED;
++	dom_node *child;
++	if (dom_node_get_first_child(node, &child) != DOM_NO_ERR) return false;
++	while (child) {
++		dom_node *next;
++		dom_node_type type;
++		dom_html_element_type tag;
++		if (dom_node_get_node_type(child, &type) == DOM_NO_ERR && type == DOM_ELEMENT_NODE &&
++				dom_html_element_get_tag_type(child, &tag) == DOM_NO_ERR &&
++				tag == DOM_HTML_ELEMENT_TYPE_SUMMARY) {
++			dom_node_unref(child);
++			return true;
++		}
++		dom_exception e = dom_node_get_next_sibling(child, &next);
++		dom_node_unref(child);
++		if (e != DOM_NO_ERR) return false;
++		child = next;
++	}
++	struct box *row = box_create(NULL, NULL, false, NULL, NULL, NULL, NULL, html->bctx);
++	struct box *label = box_create(NULL, box->style, false, NULL, NULL, NULL, NULL, html->bctx);
++	if (!row || !label) return false;
++	row->type = BOX_INLINE_CONTAINER;
++	row->flags |= DETAILS_DEFAULT_SUMMARY;
++	label->type = BOX_TEXT;
++	label->text = open ? "- Details" : "+ Details";
++	label->length = strlen(label->text);
++	box_add_child(box, row);
++	box_add_child(row, label);
++	return true;
++}
+ 
+ 
+ /**
+@@ -1898,6 +1936,10 @@
+ 		res = box_frameset(node, content, box, convert_children);
+ 		break;
+ 
++	case DOM_HTML_ELEMENT_TYPE_DETAILS:
++		res = box_details(node, content, box);
++		break;
++
+ 	case DOM_HTML_ELEMENT_TYPE_IFRAME:
+ 		res = box_iframe(node, content, box, convert_children);
+ 		break;
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -573,6 +573,7 @@
+ 		      ACTION_NONE,
+ 		      ACTION_NOSEND, /**< do not send status and pointer message */
+ 		      ACTION_SUBMIT,
++		      ACTION_DISCLOSURE,
+ 		      ACTION_GO,
+ 		      ACTION_JS,
+ 		} action;
+@@ -580,6 +581,9 @@
+ 
+ 	/** dom node */
+ 	struct dom_node *node;
++
++	/** Details element owning the hit summary, borrowed from its layout box. */
++	struct dom_node *disclosure;
+ 
+ 	/** html object */
+ 	struct {
+@@ -698,6 +702,15 @@
+ 			goto next_box;
+ 		}
+ 
++		if (box->flags & DETAILS_PRIMARY_SUMMARY) {
++			dom_node *owner = NULL;
++			if (dom_node_get_parent_node(box->node, &owner) == DOM_NO_ERR && owner) {
++				man->disclosure = owner;
++				dom_node_unref(owner); /* its layout box owns a reference */
++			}
++		} else if ((box->flags & DETAILS_DEFAULT_SUMMARY) && box->parent) {
++			man->disclosure = box->parent->node;
++		}
+ 		if (box->node != NULL) {
+ 			man->node = box->node;
+ 		}
+@@ -1379,6 +1392,9 @@
+ 	} else if (mas.link.url != NULL) {
+ 		res = link_mouse_action(html, bw, mouse, x, y, &mas);
+ 
++	} else if (mas.disclosure) {
++		mas.result.pointer = BROWSER_POINTER_POINT;
++		if (mouse & BROWSER_MOUSE_CLICK_1) mas.result.action = ACTION_DISCLOSURE;
+ 	} else {
+ 		res = default_mouse_action(html, bw, mouse, x, y, &mas);
+ 
+@@ -1416,6 +1432,16 @@
+ 				  mas.gadget.control);
+ 		break;
+ 
++	case ACTION_DISCLOSURE: {
++		bool open;
++		if (html_node_is_connected(html, mas.disclosure) &&
++				dom_element_has_attribute(mas.disclosure, corestring_dom_open, &open) == DOM_NO_ERR) {
++			dom_exception e = open ? dom_element_remove_attribute(mas.disclosure, corestring_dom_open) :
++				dom_element_set_attribute(mas.disclosure, corestring_dom_open, corestring_dom_details_empty);
++			if (e == DOM_NO_ERR) html_dom_modified(html);
++		}
++		break;
++	}
+ 	case ACTION_GO:
+ 		res = browser_window_navigate(
+ 				browser_window_find_target(bw,
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -399,6 +399,9 @@
+ 		break;
+ 	case DOM_HTML_ELEMENT_TYPE_ISINDEX:
+ 		SET_HTML_CLASS(ISINDEX)
++		break;
++	case DOM_HTML_ELEMENT_TYPE_DETAILS:
++		SET_HTML_CLASS(DETAILS)
+ 		break;
+ 	case DOM_HTML_ELEMENT_TYPE_CANVAS:
+ 		SET_HTML_CLASS(CANVAS)
+--- a/content/handlers/javascript/duktape/netsurf.bnd
++++ b/content/handlers/javascript/duktape/netsurf.bnd
+@@ -156,6 +156,24 @@
+ init HTMLDialogElement(struct dom_html_element *html_dialog_element::html_element);
+ init HTMLMenuItemElement(struct dom_html_element *html_menu_item_element::html_element);
+ init HTMLDetailsElement(struct dom_html_element *html_details_element::html_element);
++prologue HTMLDetailsElement() %{
++#include "utils/corestrings.h"
++%}
++getter HTMLDetailsElement::open()
++%{
++	bool open = false;
++	dom_element_has_attribute(priv->parent.parent.parent.node, corestring_dom_open, &open);
++	duk_push_boolean(ctx, open);
++	return 1;
++%}
++setter HTMLDetailsElement::open()
++%{
++	if (duk_to_boolean(ctx, 0))
++		dom_element_set_attribute(priv->parent.parent.parent.node, corestring_dom_open, corestring_dom_details_empty);
++	else
++		dom_element_remove_attribute(priv->parent.parent.parent.node, corestring_dom_open);
++	return 0;
++%}
+ init HTMLFieldSetElement(struct dom_html_element *html_field_set_element::html_element);
+ init HTMLMeterElement(struct dom_html_element *html_meter_element::html_element);
+ init HTMLProgressElement(struct dom_html_element *html_progress_element::html_element);
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -150,6 +150,10 @@
+ 	display: block;
+ }
+ 
++/* Native disclosure layout controls which children participate in rendering. */
++details, summary { display: block; }
++details > summary:first-of-type { display: list-item; margin-left: 1em; list-style-type: disc; cursor: pointer; }
++
+ mark {
+ 	background: yellow;
+ 	color: black;
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -366,6 +366,8 @@
+ CORESTRING_DOM_STRING(wheel);
+ CORESTRING_DOM_STRING(sort);
+ CORESTRING_DOM_STRING(toggle);
++CORESTRING_DOM_STRING(open);
++CORESTRING_DOM_VALUE(details_empty, "");
+ /* DOM userdata keys, not really CSS */
+ CORESTRING_DOM_STRING(__ns_key_box_node_data);
+ CORESTRING_DOM_STRING(__ns_key_libcss_node_data);

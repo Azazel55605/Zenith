@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 from functools import partial
+import gzip
 import hashlib
 import http.server
 import importlib.util
@@ -44,14 +45,110 @@ def load(name, filename):
     return mod
 
 
-def start_server(stack, served, requests, tls=None):
+def start_server(stack, served, requests, tls=None, cors_origin=None):
     class Handler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_GET(self):
             requests.append(self.path)
+            if self.path == "/consent-start":
+                self.send_response(302)
+                self.send_header("Set-Cookie", "visit=first; Domain=fixture.test; Secure; HttpOnly; Path=/")
+                self.send_header("Set-Cookie", "private=search; Secure; Path=/")
+                self.send_header("Location", f"https://consent.fixture.test:{self.server.server_port}/consent-choice.html")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/consent-choice.html" and self.headers.get("Cookie") != "visit=first":
+                self.send_error(403)
+                return
+            if self.path == "/consent-result.html":
+                if set((self.headers.get("Cookie") or "").split("; ")) != {"visit=first", "private=search", "choice=declined"}:
+                    self.send_error(403)
+                    return
+            if self.path == "/cors-data":
+                if not cors_origin or self.headers.get("Origin") != cors_origin or self.headers.get("Cookie"):
+                    self.send_error(403)
+                    return
+                data = b"cross-origin fixture"
+                self.send_response(200)
+                self.send_header("Access-Control-Allow-Origin", cors_origin)
+                self.send_header("Access-Control-Expose-Headers", "X-Public")
+                self.send_header("X-Public", "visible")
+                self.send_header("X-Private", "hidden")
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if self.path.startswith("/browse-data.json?"):
+                encodings = [s.strip() for s in self.headers.get("Accept-Encoding", "").lower().split(",")]
+                if ("gzip" not in encodings or self.headers.get("X-Lookup-Client") != "nebula-fixture"
+                        or self.headers.get("Cookie") != "lookup-page=started"):
+                    self.send_error(406)
+                    return
+                data = gzip.compress(b'{"name":"blue sky"}', mtime=0)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Set-Cookie", "lookup=ready; Path=/browse-client-check; Secure; HttpOnly")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             return super().do_GET()
+
+        def do_POST(self):
+            if self.path == "/browse-client-check":
+                expected = b'{"name":"blue sky"}'
+                if (self.headers.get_content_type() != "application/json"
+                        or self.headers.get("Cookie") != "lookup=ready"
+                        or self.headers.get("Content-Length") != str(len(expected))
+                        or self.rfile.read(len(expected)) != expected):
+                    self.send_error(400)
+                    return
+                requests.append("POST /browse-client-check")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(expected)))
+                self.end_headers()
+                self.wfile.write(expected)
+                return
+            if self.path == "/consent-save":
+                length = int(self.headers.get("Content-Length", 0))
+                if (self.headers.get("Cookie") != "visit=first" or length != 13
+                        or self.rfile.read(length) != b"choice=reject"):
+                    self.send_error(403)
+                    return
+                requests.append("POST /consent-save")
+                self.send_response(303)
+                self.send_header("Set-Cookie", "choice=declined; Domain=.fixture.test; Secure; HttpOnly; Path=/")
+                self.send_header("Location", f"https://search.fixture.test:{self.server.server_port}/consent-result.html")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path != "/browse-submit" or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+                self.send_error(400)
+                return
+            expected = b"place=blue+sky"
+            if self.headers.get("Content-Length") != str(len(expected)) or self.rfile.read(len(expected)) != expected:
+                self.send_error(400)
+                return
+            requests.append("POST /browse-submit")
+            self.send_response(303)
+            self.send_header("Location", "/browse-saved.html")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def end_headers(self):
+            if self.path == "/js-site.html":
+                self.send_header("X-Fixture-Data", "a" * (12 * 1024))
+                self.send_header("Content-Security-Policy",
+                                 "script-src 'nonce-c2l0ZQ==' 'strict-dynamic' 'unsafe-eval'; "
+                                 "object-src 'none'; base-uri 'self'")
+            super().end_headers()
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=served))
     if tls:
@@ -86,8 +183,14 @@ def glyph_examples():
     return f'<table style="font:20px monospace;color:white;text-align:center"><tr>{cells}</tr></table>'
 
 
-def responsive_fixture(served):
+def responsive_fixture(served, initial_viewport):
     narrow, medium, wide = RESPONSIVE_COLORS
+    # The desktop sizes the initial window for the display. Choose a
+    # breakpoint inside the space that hiding the rail will release.
+    breakpoint = initial_viewport + 32
+    # Body margins total 48px. Two tracks and their 16px gap must just
+    # exceed the initial width and fit after the rail closes.
+    minimum_track = (initial_viewport - 48 - 16) // 2 + 1
     (served / "responsive.html").write_text(
         '<!doctype html><meta charset="utf-8"><title>Responsive form</title>'
         '<link rel="stylesheet" href="/responsive.css"><form action="/submitted.html" method="get">'
@@ -101,11 +204,11 @@ def responsive_fixture(served):
         f'.field{{width:270px;padding:10px;background:#{FIELD_COLOR}}} input{{width:200px;height:24px}}'
         f'button{{display:block;width:240px;height:60px;color:white;background:#{narrow};'
         'font:bold 18px sans-serif;border:0;margin-top:12px}'
-        f'@media (min-width:620px){{button{{width:300px;background:#{medium}}}}}'
+        f'@media (min-width:{breakpoint}px){{button{{width:300px;background:#{medium}}}}}'
         f'@media (min-width:900px){{button{{width:360px;background:#{wide}}}}}'
         '.grid{display:grid;grid-template-columns:1fr 2fr;width:calc(120px + 120px);margin-top:8px}'
         '.grid>div{height:16px}'
-        ':root{--card-tracks:repeat(auto-fit,minmax(270px,1fr));--first-tint:red;--brand:120deg 100% 50%;'
+        f':root{{--card-tracks:repeat(auto-fit,minmax({minimum_track}px,1fr));--first-tint:red;--brand:120deg 100% 50%;'
         f'--third-tint:#{CARD_COLORS[2]}}}'
         '.cards{display:grid;grid-template-columns:var(--card-tracks);'
         '--first-tint:rgb(207 232 220 / 20%);gap:16px;background:#203040;margin-top:12px}'
@@ -113,7 +216,7 @@ def responsive_fixture(served):
         '.second{background-color:var(--unset-tint,hsl(var(--brand) / 50%))}'
         '.third{background-color:var(--third-tint)}'
         f'html{{font-size:20px}} .rem{{width:2rem;height:6px;background:#{REM_COLOR}}}'
-        '@media(min-width:620px){html{font-size:30px}}'
+        f'@media(min-width:{breakpoint}px){{html{{font-size:30px}}}}'
         f'.measure{{width:240px;height:12px;background:#{MEASURE_COLOR}}}'
         f'.gap-reference{{width:16px;height:16px;background:#{GAP_COLOR}}}')
     fixture_file(served, "submitted.html", "975414", "Submitted form", "Draft received")
@@ -136,11 +239,10 @@ def check_responsive(mouse, monitor, inputs, login, click, keep, origin, request
             previous_row = color_mask(frame, bytes.fromhex(GRID_COLORS[2])).getbbox()
             measure = color_mask(frame, bytes.fromhex(MEASURE_COLOR)).getbbox()
             gap = color_mask(frame, bytes.fromhex(GAP_COLOR)).getbbox()
-            # The clean Zenith profile uses 90 DPI, giving 225 device pixels for
-            # 240 CSS px. Compare spaces against independent, plainly sized boxes.
-            if (not measure or measure[2] - measure[0] != 225 or not gap or
-                    (gap[2] - gap[0], gap[3] - gap[1]) != (15, 15)):
-                raise RuntimeError(f"Missing 90-DPI CSS length references on {name}: {measure}, {gap}")
+            # At default zoom, CSS pixels match Zenith's logical window pixels.
+            if (not measure or measure[2] - measure[0] != 240 or not gap or
+                    (gap[2] - gap[0], gap[3] - gap[1]) != (16, 16)):
+                raise RuntimeError(f"Missing 96-DPI CSS length references on {name}: {measure}, {gap}")
             if not previous_row or cards[0][1] - previous_row[3] != measure[3] - measure[1]:
                 raise RuntimeError(f"Adjacent Grid containers lost their 12px margin on {name}: {previous_row}, {cards[0]}")
             for i, card in enumerate(cards):
@@ -167,7 +269,15 @@ def check_responsive(mouse, monitor, inputs, login, click, keep, origin, request
     # Find overlays the bottom of the page. Observe it before changing zoom,
     # then require both the new media colour and the scaled root-relative width.
     with Image.open(keep / "form-hidden.png") as baseline:
-        overlay_area = (hidden[0] + 8, hidden[1] + 360, hidden[2] - 8, hidden[1] + 398)
+        # The fixture leaves an empty gutter on both sides of the form. Follow
+        # that background down from the top rule to the actual client inset.
+        gutter_x = hidden[0] + 12
+        background = baseline.getpixel((gutter_x, hidden[3]))
+        bottom = next((y for y in range(hidden[3], baseline.height)
+                       if baseline.getpixel((gutter_x, y)) != background), baseline.height)
+        if bottom - hidden[3] < 52:
+            raise RuntimeError("Could not locate the responsive page bottom before opening Find")
+        overlay_area = (hidden[0] + 8, bottom - 44, hidden[2] - 8, bottom - 6)
         baseline_strip = baseline.crop(overlay_area)
     def find_visible(frame):
         changed = ImageChops.difference(frame.crop(overlay_area), baseline_strip).convert("L").histogram()
@@ -304,8 +414,11 @@ def glyphs_rendered(frame):
 
 def check_toolbar_icons(frame, page_left, page_top):
     icons = load("ns_ui_icons", "tools/build-ui-icons.py")
-    for name, dx in (("panel-left", 18), ("arrow-left", 58), ("arrow-right", 98), ("lock", 182)):
-        directory = "userland/netsurf/icons" if name == "panel-left" else "userland/ui/icons"
+    # The coordinator owns the address bar. A renderer reporting a committed,
+    # verified HTTPS load gets the globe; only a directly observed main
+    # response can attest the address-bar lock. Failed/mixed loads warn.
+    for name, dx in (("panel-left", 18), ("arrow-left", 58), ("arrow-right", 98), ("globe", 182)):
+        directory = "userland/netsurf/icons" if name in ("panel-left", "globe") else "userland/ui/icons"
         mask = icons.rasterize((ROOT / directory / (name + ".svg")).read_text(), 16)
         def matches(x, y):
             pixels = frame.crop((x, y, x + 16, y + 16)).convert("L").tobytes()
@@ -316,7 +429,7 @@ def check_toolbar_icons(frame, page_left, page_top):
         if not any(matches(page_left + dx + x, page_top - 34 + y)
                    for x in (-1, 0, 1) for y in (-1, 0, 1)):
             raise RuntimeError("Missing rendered standard toolbar icon: " + name)
-    print("PASS sidebar, Back, Forward and verified HTTPS lock matched their standard toolbar glyphs")
+    print("PASS sidebar, Back, Forward and renderer HTTPS indicator matched their toolbar glyphs")
 
 
 def menu_first_row(mouse, keep, name, before, anchor):
@@ -538,14 +651,116 @@ p {box-sizing:border-box;width:260px;min-height:60px;color:white;padding:9px;fon
 if (window.order === "ABC") {
   output.textContent = "Both scripts ran in order"; output.className = "complete";
 }</script></body></html>"""
+    (served / "consent-choice.html").write_text(
+        "<!doctype html><title>Consent</title><style>"
+        "button{color:white;width:260px;height:62px}#wide{background:#70523e}#compact{background:#754433}"
+        "@media only screen and (max-width:480px){#wide{display:none}}"
+        "@media not screen and (max-width:480px){#compact{display:none}}"
+        "</style><form method=post action='/consent-save'>"
+        "<input type=hidden name=choice value=reject>"
+        "<button id=compact>Reject</button><button id=wide>Reject optional cookies</button></form>")
+    (served / "consent-result.html").write_text(
+        "<!doctype html><title>Search</title><p style='background:#315969;color:white;width:260px;height:62px;"
+        "padding:9px;font:bold 20px sans-serif'>"
+        "Returned to search</p>")
     (served / "js-web.html").write_text(page)
     # Distinct colors acknowledge the newly painted destination even when both
     # consecutive pages have the same permission or come from the same origin.
     (served / "js-sibling.html").write_text(page.replace("#794332", "#735b36"))
     (served / "js-next.html").write_text(page.replace("#446b41", "#2d6863"))
     (served / "js-alternate.html").write_text(page.replace("#794332", "#7d485b"))
-    (served / "js-first.js").write_text('window.order = typeof window.order === "undefined" ? "A" : "reused";')
+    # Nested application expressions exercise the native renderer stack while
+    # the later script and painted swatch verify that execution returned.
+    nested = "(" * 170 + '"A"' + ")" * 170
+    (served / "js-first.js").write_text(f'window.order = typeof window.order === "undefined" ? {nested} : "reused";')
     (served / "js-second.js").write_text('window.order += "C";')
+    (served / "js-site.html").write_text("""<!doctype html><title>Site compatibility</title>
+<style>html{border-top:3px solid #7c306e}
+p{box-sizing:border-box;width:260px;height:62px;padding:9px;color:white;background:#333;font:bold 20px sans-serif}
+.ready{background:#347865}</style><main><p class="output">Loading</p></main>
+<script src="/js-unapproved.js"></script>
+<script nonce="c2l0ZQ==">
+var child = document.createElement('script');
+child.nonce = document.currentScript.nonce;
+child.src = '/js-site-child.js';
+child.onload = function() {
+  var p = document.querySelector('main .output');
+  if (window.childRan && document.querySelectorAll('main > p').length === 1) {
+    p.textContent = 'Script loaded'; p.className = 'ready';
+  }
+};
+document.head.appendChild(child);
+</script>""")
+    (served / "js-site-child.js").write_text("window.childRan = true;")
+    (served / "browse.html").write_text("""<!doctype html><meta charset=utf-8><title>Browse places</title>
+<style>button,summary{display:block;box-sizing:border-box;width:260px;height:62px;padding:9px;
+color:white;border:0;border-radius:999px;font:bold 20px sans-serif}
+summary{background:#735639} #save{background:#486943}
+@media (width < calc(2 * 40rem)){:is(#places,.places) :where(#load){background:#465c92}}</style>
+<main id=places><details><summary>Find a place</summary>
+<button type=button id=load><span>Look up places</span></button></details>
+<form action="/browse-submit" method=post><input type=hidden name=place id=place>
+<button id=save type=submit style="display:none">Save selected place</button></form>
+<template id=result><p class=city></p></template><z-places id=results></z-places></main>
+<script>
+function Places(){return HTMLElement.call(this)}
+Places.prototype=Object.create(HTMLElement.prototype,{constructor:{value:Places}});
+Places.prototype.connectedCallback=function(){
+  var host=this,root=this.attachShadow({mode:'closed'}),list=document.createElement('section');
+  root.appendChild(list);
+  host.addEventListener('selected',function(e){
+    if(e.target!==host)throw Error('Unretargeted selection');
+    document.getElementById('place').value=e.detail;
+    document.getElementById('save').removeAttribute('style');
+  },{once:true});
+  new MutationObserver(function(records,observer){
+    var city=list.querySelector('.city');
+    if(!city)return;
+    observer.disconnect();
+    city.dispatchEvent(new CustomEvent('selected',{bubbles:true,composed:true,detail:city.textContent}));
+  }).observe(list,{childList:true});
+  host.show=function(card){list.appendChild(card)};
+};
+customElements.define('z-places',Places);
+var page=document.getElementById('places');
+page.addEventListener('click',function(e){
+  var link=e.target.closest('button');
+  if(!link || !link.matches('#load'))return;
+  var started=performance.now(), preview=new Image(32,18);
+  if(!(performance.timeOrigin>0) || preview.width!==32 || preview.height!==18)throw Error('Document APIs unavailable');
+  var face=String.fromCharCode(0xd83d,0xde03), glob=/(\\u{1f603})/gu, match=glob.exec('A'+face);
+  if(!match||match[1]!==face||match.index!==1||glob.lastIndex!==3||!glob.unicode)throw Error('Unicode regex');
+  var destination=document.createElement('a');destination.href='./browse-data.json';
+  var url=new URL(destination.href);
+  url.searchParams.set('q','blue sky');
+  var lookup=new Request(url,{headers:{'X-Lookup-Client':'nebula-fixture'}});
+  if(!navigator.cookieEnabled)throw Error('First-party cookies unavailable');
+  document.cookie='lookup-page=started; Path=/browse-data.json; Secure';
+  fetch(lookup).then(function(r){
+    if(!r.ok || r.headers.has('Set-Cookie'))throw Error('Lookup failed');
+    return r.json();
+  }).then(function(data){
+    return new Promise(function(resolve,reject){
+      var request=new XMLHttpRequest();
+      request.open('POST','/browse-client-check');request.responseType='json';
+      request.setRequestHeader('Content-Type','application/json');
+      request.onload=function(){
+        if(request.status===200 && request.response && request.response.name===data.name)resolve(request.response);
+        else reject(Error('XHR lookup response'));
+      };
+      request.onerror=function(){reject(Error('XHR lookup transport'))};
+      request.send(JSON.stringify({name:data.name}));
+    });
+  }).then(function(data){
+    if(performance.now()<started)throw Error('Document clock moved backwards');
+    var card=document.getElementById('result').content.cloneNode(true);
+    card.querySelector('.city').textContent=data.name;
+    var results=document.getElementById('results');
+    results.show(card);
+  });
+});
+</script>""")
+    fixture_file(served, "browse-saved.html", "714960", "Saved", "Your place was saved")
     (served / "w").write_text(f"native run netsurf --javascript {origin}/js-web.html; echo NS_JS_WEB_EXIT=$? | logger\n")
 
 
@@ -553,7 +768,27 @@ def check_web_scripts(machine, mouse, monitor, inputs, login, terminal, click, k
                       http_requests, alternate_requests, https_requests):
     def type_url(url):
         inputs.monitor_text(monitor, "sendkey ctrl-l 50")
-        login.monitor_type(monitor, url + "\n")
+        # A busy guest can lose the tail of a host keyboard burst. Observe the
+        # field's real caret advancing before sending another character or Enter.
+        inputs.monitor_text(monitor, "sendkey backspace 30")
+        def caret(previous):
+            deadline = time.monotonic() + 10
+            while True:
+                frame = Image.open(io.BytesIO(mouse.capture(keep / "address-edit.ppm"))).convert("RGB")
+                field = frame.crop(address_ink)
+                background = Image.new("RGB", field.size, field.getpixel((field.width - 1, 0)))
+                ink = ImageChops.difference(field, background).getbbox()
+                if ink and ink[3] - ink[1] >= 18:
+                    if (previous is None and ink[2] - ink[0] == 1) or (previous is not None and ink[2] > previous):
+                        return ink[2]
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Address field did not acknowledge keyboard input; see address-edit.ppm")
+                time.sleep(.05)
+        right = caret(None)
+        for character in url:
+            login.monitor_type(monitor, character)
+            right = caret(right)
+        inputs.monitor_text(monitor, "sendkey ret 30")
 
     def script_requests(requests):
         return [p for p in requests if p.endswith(".js")]
@@ -572,6 +807,11 @@ def check_web_scripts(machine, mouse, monitor, inputs, login, terminal, click, k
     start = len(machine.log())
     login.monitor_type(monitor, "sh /root/w\n")
     rendered_swatch(mouse, keep, "js-http", "446b41")
+    with Image.open(keep / "js-http.png") as page:
+        left, top, right, _ = color_mask(page.convert("RGB"), bytes.fromhex(PAGE_EDGE)).getbbox()
+    # Interior of the location field in the fixture toolbar, excluding its
+    # rounded ends and the suggestions drawn below it.
+    address_ink = (left + 178, top - 36, right - 70, top - 16)
     if sorted(script_requests(http_requests)) != ["/js-first.js", "/js-second.js"]:
         raise RuntimeError(f"Unexpected initial HTTP script requests: {script_requests(http_requests)}")
     inputs.monitor_text(monitor, "sendkey ctrl-t 50")
@@ -581,6 +821,11 @@ def check_web_scripts(machine, mouse, monitor, inputs, login, terminal, click, k
     rendered_swatch(mouse, keep, "js-tab-restored", "446b41")
     type_url(origin + "/js-next.html")
     rendered_swatch(mouse, keep, "js-fresh-global", "2d6863")
+    type_url(origin + "/cors.html")
+    rendered_swatch(mouse, keep, "cors-response", "316f82")
+    if alternate_requests.count("/cors-data") != 1:
+        raise RuntimeError("Missing credentialless cross-origin request")
+    print("PASS cross-origin Fetch checked the document origin and exposed the permitted response header", flush=True)
     type_url(alternate + "/js-alternate.html")
     rendered_swatch(mouse, keep, "js-port-off", "7d485b")
     if script_requests(alternate_requests):
@@ -593,8 +838,44 @@ def check_web_scripts(machine, mouse, monitor, inputs, login, terminal, click, k
     rendered_swatch(mouse, keep, "js-https", "446b41")
     if sorted(script_requests(https_requests)) != ["/js-first.js", "/js-second.js"]:
         raise RuntimeError(f"Unexpected HTTPS script requests: {script_requests(https_requests)}")
-    toggle_permission("js-https", "js-block-menu")
+    type_url(secure + "/js-site.html")
+    rendered_swatch(mouse, keep, "js-site", "347865")
+    if https_requests.count("/js-site-child.js") != 1 or "/js-unapproved.js" in https_requests:
+        raise RuntimeError("Unexpected script requests from the nonce-protected page")
+    print("PASS verified HTTPS page with 12 KiB field, nonce-restricted dynamic script and DOM selectors", flush=True)
+    type_url(secure + "/browse.html")
+    def collapsed(frame):
+        return all(color_mask(frame, bytes.fromhex(color)).getbbox() is None for color in ("465c92", "486943"))
+    click(*rendered_swatch(mouse, keep, "browse-disclosure", "735639", collapsed))
+    def rounded_control(frame):
+        fill = color_mask(frame, bytes.fromhex("465c92"))
+        bounds = fill.getbbox()
+        if not bounds:
+            return False
+        left, top, right, bottom = bounds
+        cy = (top + bottom) // 2
+        return (right-left > 180 and bottom-top > 40 and fill.getpixel((left+3, cy))
+                and not fill.getpixel((left+3, top+3)) and not fill.getpixel((right-4, bottom-4)))
+    click(*rendered_swatch(mouse, keep, "browse-lookup", "465c92", rounded_control))
+    click(*rendered_swatch(mouse, keep, "browse-submit", "486943"))
+    rendered_swatch(mouse, keep, "browse-saved", "714960")
+    flow = [entry for entry in https_requests if "browse-" in entry]
+    if flow != ["/browse-data.json?q=blue+sky", "POST /browse-client-check", "POST /browse-submit", "/browse-saved.html"]:
+        raise RuntimeError(f"Unexpected HTTPS lookup and form submission sequence: {flow}")
+    print("PASS disclosure, calculated breakpoint, :is/:where, rounded control, gzip JSON fetch, async JSON XHR, cloned template and form POST/303 over verified HTTPS", flush=True)
+    type_url(secure + "/js-web.html")
+    rendered_swatch(mouse, keep, "js-https-return", "446b41")
+    toggle_permission("js-https-return", "js-block-menu")
     rendered_swatch(mouse, keep, "js-revoked", "794332")
+    consent_origin = secure.replace("10.0.2.2", "search.fixture.test")
+    type_url(consent_origin + "/consent-start")
+    click(*rendered_swatch(mouse, keep, "consent-choice", "70523e",
+          lambda frame: color_mask(frame, bytes.fromhex("754433")).getbbox() is None))
+    rendered_swatch(mouse, keep, "consent-result", "315969")
+    if [entry for entry in https_requests if "/consent-" in entry] != [
+            "/consent-start", "/consent-choice.html", "POST /consent-save", "/consent-result.html"]:
+        raise RuntimeError("Unexpected sibling-host consent sequence")
+    print("PASS verified HTTPS consent redirect, host-only and Domain cookies, form submission and return", flush=True)
     inputs.monitor_text(monitor, "sendkey ctrl-q 30")
     if not machine.wait("user: NS_JS_WEB_EXIT=0", start, 30):
         raise RuntimeError("Browser did not close cleanly after web scripting")
@@ -606,6 +887,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("keep", type=Path, help="new directory for screenshots, logs and fixture copies")
     parser.add_argument("--host", action="store_true", help="check the JPEG fixture and run the fetcher contract against the built core")
+    parser.add_argument("--core", type=Path, default=ROOT / "obj/netsurf-core", help="NetSurf build directory for the host fetcher contract")
     parser.add_argument("--disk", type=Path, help="installed disposable Zenith disk with recovery Terminal")
     parser.add_argument("--elf", type=Path, help="exact ELF from this disk's build")
     parser.add_argument("--payload", type=Path, help="existing build-userland payload to package")
@@ -613,7 +895,7 @@ def main():
     args = parser.parse_args()
     keep = args.keep.resolve()
     if args.host:
-        core = ROOT / "obj/netsurf-core"
+        core = args.core.resolve()
         source = core / "netsurf-all-3.11/netsurf"
         if not (core / "libnetsurf.a").is_file():
             parser.error("build the netsurf payload first to provide its upstream core")
@@ -660,7 +942,7 @@ def main():
     package("seal", keep / "icons-bundle", keep / "keys/private.pem", served / "icons.zpk")
     package("build-native", "zenith-netsurf", args.version, payload, keep / "bundle", "--repo", "extra")
     package("seal", keep / "bundle", keep / "keys/private.pem", served / "browser.zpk")
-    ca, fingerprint = certificates(keep / "tls")
+    ca, fingerprint = certificates(keep / "tls", browser_consent_hosts=True)
     (served / "ns-ca.pem").write_bytes(ca)
 
     net = ["-netdev", "user,id=net0", "-device", "e1000e,netdev=net0"]
@@ -669,7 +951,7 @@ def main():
     http_requests, alternate_requests, https_requests = [], [], []
     with ExitStack() as resources:
         origin = start_server(resources, served, http_requests)
-        alternate = start_server(resources, served, alternate_requests)
+        alternate = start_server(resources, served, alternate_requests, cors_origin=origin)
         secure = start_server(resources, served, https_requests, context(keep / "tls"))
         fixture_file(served, "local.html", "9635b2", "Local document", "Open HTTP page", origin + "/first.html",
                      extra_html=guest_netsurf_png.image_html())
@@ -680,9 +962,16 @@ def main():
                      external=True, extra_html=strip + photo)
         fixture_file(served, "secure.html", "a74726", "Verified HTTPS", "Secure page loaded",
                      extra_html=glyph_examples())
-        responsive_fixture(served)
         local_script_fixtures(served)
         web_script_fixtures(served, origin)
+        (served / "cors.html").write_text("""<!doctype html><title>Cross-origin request</title>
+<style>p{background:#333;color:white;width:240px;padding:1em}.ready{background:#316f82}</style>
+<p id=result>Reading from another origin</p><script>
+fetch('%s/cors-data',{credentials:'omit'}).then(function(r){
+ if(r.type!=='cors'||r.headers.get('x-public')!=='visible'||r.headers.has('x-private'))throw Error();
+ return r.text();
+}).then(function(s){if(s==='cross-origin fixture')document.getElementById('result').className='ready';});
+</script>""" % alternate)
         (served / "b").write_text("native run netsurf file:///root/ns-local.html | logger; echo NS_BROWSER_EXIT=$? | logger\n")
         profile_revision = 'for rev in /root/.nebula/r*; do latest=$rev; done\n'
         (served / "c").write_text(profile_revision + 'cat "$latest/data" > /root/browser-saved\n'
@@ -706,6 +995,8 @@ def main():
                 command(f"recovery fetch --kernel --replace {origin}/{remote} /root/{local}", "NS_GET_" + remote.split(".")[0].replace("-", "_"))
             command("pkg trust /root/ns-key " + hashlib.sha256(key).hexdigest(), "NS_TRUST")
             command("tls trust /root/ns-ca.pem " + fingerprint, "NS_TLS")
+            command("echo 10.0.2.2 search.fixture.test >> /etc/hosts; "
+                    "echo 10.0.2.2 consent.fixture.test >> /etc/hosts", "NS_CONSENT_HOSTS")
             command("pkg install /root/ns-icons.zpk", "NS_ICONS")
             command("pkg install /root/ns-browser.zpk", "NS_INSTALL")
             setup.send("poweroff\r")
@@ -795,6 +1086,7 @@ def main():
             inputs.monitor_text(monitor, "sendkey ret 30")
             rendered_swatch(mouse, keep, "title-suggestion", "a74726", image_check=glyphs_rendered)
             print("PASS local history title suggestion opened the visited HTTPS page", flush=True)
+            responsive_fixture(served, reopened_edge[2] - reopened_edge[0])
             check_responsive(mouse, monitor, inputs, login, click, keep, origin, http_requests)
             inputs.monitor_text(monitor, "sendkey ctrl-q 30")
             if not machine.wait("user: NS_REOPEN_EXIT=0", timeout=30):

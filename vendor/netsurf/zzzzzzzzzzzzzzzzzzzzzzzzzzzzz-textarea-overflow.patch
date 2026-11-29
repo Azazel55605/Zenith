@@ -1,0 +1,217 @@
+--- a/desktop/scrollbar.h
++++ b/desktop/scrollbar.h
+@@ -215,6 +215,9 @@
+ void scrollbar_mouse_drag_end(struct scrollbar *s,
+ 		browser_mouse_state mouse, int x, int y);
+ 
++/** End a drag at its current offset when a control disappears. */
++void scrollbar_cancel_drag(struct scrollbar *s);
++
+ 
+ /**
+  * Called when the content is being dragged to the scrollbars have to adjust.
+--- a/desktop/scrollbar.c
++++ b/desktop/scrollbar.c
+@@ -973,6 +973,21 @@
+ 	s->client_callback(s->client_data, &msg);
+ }
+ 
++void scrollbar_cancel_drag(struct scrollbar *s)
++{
++	/* A zero delta finishes the drag without changing its current offset. */
++	int x = s->horizontal ? s->drag_start_coord : 0;
++	int y = s->horizontal ? 0 : s->drag_start_coord;
++	if (s->pair_drag) {
++		if (s->horizontal)
++			y = s->pair->drag_start_coord;
++		else
++			x = s->pair->drag_start_coord;
++	}
++	scrollbar_mouse_drag_end(s, 0, x, y);
++}
++
++
+ 
+ /*
+  * Exported interface.  Documented in scrollbar.h
+--- a/desktop/textarea.h
++++ b/desktop/textarea.h
+@@ -328,13 +328,15 @@
+  * \param right		the new right padding of the textarea
+  * \param bottom	the new bottom padding of the textarea
+  * \param left		the new left padding of the textarea
++ * \param hide_bar_x  suppress horizontal scrollbar input and painting
++ * \param hide_bar_y  suppress vertical scrollbar input and painting
+  */
+ void textarea_set_layout(
+ 		struct textarea *ta,
+ 		const plot_font_style_t *fstyle,
+ 		int width, int height,
+ 		int top, int right,
+-		int bottom, int left);
++		int bottom, int left, bool hide_bar_x, bool hide_bar_y);
+ 
+ 
+ /**
+--- a/desktop/textarea.c
++++ b/desktop/textarea.c
+@@ -94,6 +94,7 @@
+ 
+ 	struct scrollbar *bar_x;	/**< Horizontal scroll. */
+ 	struct scrollbar *bar_y;	/**< Vertical scroll. */
++	bool hide_bar_x, hide_bar_y;
+ 
+ 	unsigned int flags;		/**< Textarea flags */
+ 	int vis_width;			/**< Visible width, in pixels */
+@@ -279,12 +280,19 @@
+ 	else if (x > x1)
+ 		xs += (x - x1);
+ 
+-	if (ta->bar_x == NULL && ta->scroll_x != 0 &&
++	if (!ta->hide_bar_x && ta->bar_x == NULL && ta->scroll_x != 0 &&
+ 			ta->flags & TEXTAREA_MULTILINE) {
+ 		/* Scrollbar removed, set to zero */
+ 		ta->scroll_x = 0;
+ 		scrolled = true;
+ 
++	} else if (ta->hide_bar_x && (ta->flags & TEXTAREA_MULTILINE)) {
++		/* CSS hides scrollbar controls, but editing must still reveal the caret. */
++		xs = max(0, min(xs, ta->h_extent - vis));
++		if (xs != ta->scroll_x) {
++			ta->scroll_x = xs;
++			scrolled = true;
++		}
+ 	} else if (xs != ta->scroll_x) {
+ 		/* Scrolled, set new pos. */
+ 		if (ta->bar_x != NULL) {
+@@ -331,6 +339,12 @@
+ 				scrolled = true;
+ 			}
+ 
++		} else if (ta->hide_bar_y) {
++			ys = max(0, min(ys, ta->v_extent - vis));
++			if (ys != ta->scroll_y) {
++				ta->scroll_y = ys;
++				scrolled = true;
++			}
+ 		} else if (ta->bar_y == NULL && ta->scroll_y != 0) {
+ 			/* Scrollbar removed, set to zero */
+ 			ta->scroll_y = 0;
+@@ -441,10 +455,9 @@
+ 
+ 				ta->callback(ta->data, &msg);
+ 			}
+-		} else if (scrolled && !(ta->flags & TEXTAREA_MULTILINE)) {
++		} else if (scrolled && (!(ta->flags & TEXTAREA_MULTILINE) || ta->hide_bar_x || ta->hide_bar_y)) {
+ 			/* Textarea scrolled, whole area needs redraw */
+-			/* With multi-line textareas, the scrollbar
+-			 * callback will have requested redraw. */
++			/* Visible scrollbars request their own redraw through the callback. */
+ 			msg.ta = ta;
+ 			msg.type = TEXTAREA_MSG_REDRAW_REQUEST;
+ 			msg.data.redraw.x0 = 0;
+@@ -725,8 +738,8 @@
+ 	switch(scrollbar_data->msg) {
+ 	case SCROLLBAR_MSG_MOVED:
+ 		/* Scrolled; redraw everything */
+-		ta->scroll_x = scrollbar_get_offset(ta->bar_x);
+-		ta->scroll_y = scrollbar_get_offset(ta->bar_y);
++		if (!ta->hide_bar_x) ta->scroll_x = scrollbar_get_offset(ta->bar_x);
++		if (!ta->hide_bar_y) ta->scroll_y = scrollbar_get_offset(ta->bar_y);
+ 
+ 		msg.ta = ta;
+ 		msg.type = TEXTAREA_MSG_REDRAW_REQUEST;
+@@ -1027,7 +1040,7 @@
+ 			if (x > h_extent) {
+ 				h_extent = x;
+ 			}
+-			if (x > avail_width && ta->bar_x == NULL) {
++			if (x > avail_width && !ta->hide_bar_x && ta->bar_x == NULL) {
+ 				/* We need to insert a horizontal scrollbar */
+ 				int w = ta->vis_width - 2 * ta->border_width;
+ 				if (scrollbar_create(true, w, w, w,
+@@ -1082,7 +1095,7 @@
+ 					ta->lines[line++].width = x;
+ 				}
+ 
+-				if (line > scroll_lines && ta->bar_y == NULL)
++				if (line > scroll_lines && !ta->hide_bar_y && ta->bar_y == NULL)
+ 					break;
+ 
+ 				continue;
+@@ -1103,11 +1116,11 @@
+ 			ta->lines[line].b_length = b_off;
+ 			ta->lines[line++].width = x;
+ 
+-			if (line > scroll_lines && ta->bar_y == NULL)
+-				break;
+-		}
+-
+-		if (h_extent <= avail_width && ta->bar_x != NULL) {
++			if (line > scroll_lines && !ta->hide_bar_y && ta->bar_y == NULL)
++				break;
++		}
++
++		if ((h_extent <= avail_width || ta->hide_bar_x) && ta->bar_x != NULL) {
+ 			/* We need to remove a horizontal scrollbar */
+ 			scrollbar_destroy(ta->bar_x);
+ 			ta->bar_x = NULL;
+@@ -1119,7 +1132,7 @@
+ 					ta->line_height;
+ 		}
+ 
+-		if (line > scroll_lines && ta->bar_y == NULL) {
++		if (line > scroll_lines && !ta->hide_bar_y && ta->bar_y == NULL) {
+ 			/* Add vertical scrollbar */
+ 			int h = ta->vis_height - 2 * ta->border_width;
+ 			if (scrollbar_create(false, h, h, h,
+@@ -1133,7 +1146,7 @@
+ 			ta->pad_right += SCROLLBAR_WIDTH;
+ 			restart = true;
+ 
+-		} else if (line <= scroll_lines && ta->bar_y != NULL) {
++		} else if ((line <= scroll_lines || ta->hide_bar_y) && ta->bar_y != NULL) {
+ 			/* Remove vertical scrollbar */
+ 			scrollbar_destroy(ta->bar_y);
+ 			ta->bar_y = NULL;
+@@ -1895,6 +1908,7 @@
+ 	ret->scroll_y = 0;
+ 	ret->bar_x = NULL;
+ 	ret->bar_y = NULL;
++	ret->hide_bar_x = ret->hide_bar_y = false;
+ 	ret->h_extent = setup->width;
+ 	ret->v_extent = setup->height;
+ 	ret->drag_start = 0;
+@@ -3338,12 +3352,18 @@
+ 		const plot_font_style_t *fstyle,
+ 		int width, int height,
+ 		int top, int right,
+-		int bottom, int left)
++		int bottom, int left, bool hide_bar_x, bool hide_bar_y)
+ {
+ 	struct rect r = {0, 0, 0, 0};
+ 
+ 	ta->vis_width = width;
+ 	ta->vis_height = height;
++	if (ta->drag_info.type == TEXTAREA_DRAG_SCROLLBAR &&
++			((hide_bar_x && !ta->hide_bar_x) || (hide_bar_y && !ta->hide_bar_y))) {
++		scrollbar_cancel_drag(ta->drag_info.data.scrollbar);
++	}
++	ta->hide_bar_x = hide_bar_x;
++	ta->hide_bar_y = hide_bar_y;
+ 	ta->pad_top = top;
+ 	ta->pad_right = right + ((ta->bar_y == NULL) ? 0 : SCROLLBAR_WIDTH);
+ 	ta->pad_bottom = bottom + ((ta->bar_x == NULL) ? 0 : SCROLLBAR_WIDTH);
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -3992,7 +3992,9 @@
+ 		textarea_set_layout(block->gadget->data.text.ta,
+ 				&fstyle, ta_width, ta_height,
+ 				block->padding[TOP], block->padding[RIGHT],
+-				block->padding[BOTTOM], block->padding[LEFT]);
++				block->padding[BOTTOM], block->padding[LEFT],
++				css_computed_overflow_x(block->style) == CSS_OVERFLOW_HIDDEN,
++				css_computed_overflow_y(block->style) == CSS_OVERFLOW_HIDDEN);
+ 	}
+ 
+ 	return true;

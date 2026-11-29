@@ -1,0 +1,538 @@
+--- a/src/stylesheet.h
++++ b/src/stylesheet.h
+@@ -59,10 +59,21 @@
+ 
+ typedef enum css_selector_detail_value_type {
+ 	CSS_SELECTOR_DETAIL_VALUE_STRING,
+-	CSS_SELECTOR_DETAIL_VALUE_NTH
++	CSS_SELECTOR_DETAIL_VALUE_NTH,
++	CSS_SELECTOR_DETAIL_VALUE_LIST
+ } css_selector_detail_value_type;
+ 
++/* Branches are detached selector chains owned by the containing detail. */
++typedef struct css_selector_list {
++	css_selector **branches;
++	size_t count;
++	uint32_t specificity;
++} css_selector_list;
++
++void css__selector_list_destroy(css_stylesheet *sheet, css_selector_list *list);
++
+ typedef union css_selector_detail_value {
++	css_selector_list *list;
+ 	lwc_string *string;		/**< Interned string, or NULL */
+ 	struct {
+ 		int32_t a;
+@@ -78,7 +89,7 @@
+ 		     comb       : 3,		/**< Type of combinator */
+ 		     next       : 1,		/**< Another selector detail
+ 						 * follows */
+-		     value_type : 1,		/**< Type of value field */
++		     value_type : 2,		/**< Type of value field */
+ 		     negate     : 1;		/**< Detail match is inverted */
+ } css_selector_detail;
+ 
+--- a/src/stylesheet.c
++++ b/src/stylesheet.c
+@@ -853,51 +853,41 @@
+ 	/* Must not be attached to a rule */
+ 	assert(selector->rule == NULL);
+ 
+-	/* Destroy combinator chain */
+-	for (c = selector->combinator; c != NULL; c = d) {
++	for (c = selector; c; c = d) {
+ 		d = c->combinator;
+-
+-		for (detail = &c->data; detail;) {
+-			if (detail->qname.ns != NULL)
++		for (detail = &c->data; detail; detail = detail->next ? detail + 1 : NULL) {
++			if (detail->qname.ns)
+ 				lwc_string_unref(detail->qname.ns);
+ 			lwc_string_unref(detail->qname.name);
+-
+-			if (detail->value_type ==
+-					CSS_SELECTOR_DETAIL_VALUE_STRING &&
+-					detail->value.string != NULL) {
++			if (detail->value_type == CSS_SELECTOR_DETAIL_VALUE_LIST)
++				css__selector_list_destroy(sheet, detail->value.list);
++			else if (detail->value_type == CSS_SELECTOR_DETAIL_VALUE_STRING &&
++					detail->value.string)
+ 				lwc_string_unref(detail->value.string);
+-			}
+-
+-			if (detail->next)
+-				detail++;
+-			else
+-				detail = NULL;
+-		}
+-
++		}
+ 		free(c);
+ 	}
+ 
+-	for (detail = &selector->data; detail;) {
+-		if (detail->qname.ns != NULL)
+-			lwc_string_unref(detail->qname.ns);
+-		lwc_string_unref(detail->qname.name);
+-
+-		if (detail->value_type == CSS_SELECTOR_DETAIL_VALUE_STRING &&
+-				detail->value.string != NULL) {
+-			lwc_string_unref(detail->value.string);
+-		}
+-
+-		if (detail->next)
+-			detail++;
+-		else
+-			detail = NULL;
+-	}
+-
+-
+-	/* Destroy this selector */
+-	free(selector);
+-
+-	return CSS_OK;
++	return CSS_OK;
++}
++
++void css__selector_list_destroy(css_stylesheet *sheet, css_selector_list *list)
++{
++	for (size_t i = 0; i < list->count; i++)
++		css__stylesheet_selector_destroy(sheet, list->branches[i]);
++	free(list->branches);
++	free(list);
++}
++
++/* A full specificity column saturates; it cannot carry into an ID column. */
++static uint32_t add_specificity(uint32_t a, uint32_t b)
++{
++	uint32_t result = 0;
++	for (unsigned shift = 0; shift < 32; shift += 8) {
++		uint32_t sum = ((a >> shift) & 255u) + ((b >> shift) & 255u);
++		result |= (sum > 255u ? 255u : sum) << shift;
++	}
++	return result;
+ }
+ 
+ /**
+@@ -984,6 +974,13 @@
+ 		d->value.string = lwc_string_ref(detail->value.string);
+ 
+ 	(*parent) = temp;
++
++	/* A functional list supplies the maximum of its valid arguments, or
++	 * zero for :where(), independently of which branch matched. */
++	if (detail->value_type == CSS_SELECTOR_DETAIL_VALUE_LIST) {
++		temp->specificity = add_specificity(temp->specificity, detail->value.list->specificity);
++		return CSS_OK;
++	}
+ 
+ 	/* Update parent's specificity */
+ 	switch (detail->type) {
+@@ -996,14 +993,14 @@
+ 	case CSS_SELECTOR_ATTRIBUTE_PREFIX:
+ 	case CSS_SELECTOR_ATTRIBUTE_SUFFIX:
+ 	case CSS_SELECTOR_ATTRIBUTE_SUBSTRING:
+-		(*parent)->specificity += CSS_SPECIFICITY_C;
++		temp->specificity = add_specificity(temp->specificity, CSS_SPECIFICITY_C);
+ 		break;
+ 	case CSS_SELECTOR_ID:
+-		(*parent)->specificity += CSS_SPECIFICITY_B;
++		temp->specificity = add_specificity(temp->specificity, CSS_SPECIFICITY_B);
+ 		break;
+ 	case CSS_SELECTOR_PSEUDO_ELEMENT:
+ 	case CSS_SELECTOR_ELEMENT:
+-		(*parent)->specificity += CSS_SPECIFICITY_D;
++		temp->specificity = add_specificity(temp->specificity, CSS_SPECIFICITY_D);
+ 		break;
+ 	}
+ 
+@@ -1046,7 +1043,7 @@
+ 	b->data.comb = type;
+ 
+ 	/* And propagate A's specificity to B */
+-	b->specificity += a->specificity;
++	b->specificity = add_specificity(b->specificity, a->specificity);
+ 
+ 	return CSS_OK;
+ }
+@@ -1643,6 +1640,23 @@
+ 	return CSS_OK;
+ }
+ 
++static size_t selector_size(const css_selector *selector)
++{
++	size_t bytes = 0;
++	for (const css_selector *s = selector; s; s = s->combinator) {
++		bytes += sizeof(*s);
++		for (const css_selector_detail *d = &s->data; d; d = d->next ? d + 1 : NULL) {
++			if (d != &s->data) bytes += sizeof(*d);
++			if (d->value_type != CSS_SELECTOR_DETAIL_VALUE_LIST) continue;
++			const css_selector_list *list = d->value.list;
++			bytes += sizeof(*list) + list->count * sizeof(*list->branches);
++			for (size_t i = 0; i < list->count; i++)
++				bytes += selector_size(list->branches[i]);
++		}
++	}
++	return bytes;
++}
++
+ /**
+  * Calculate the size of a rule
+  *
+@@ -1663,22 +1677,8 @@
+ 
+ 		/* Process selector chains */
+ 		bytes += r->items * sizeof(css_selector *);
+-		for (i = 0; i < r->items; i++) {
+-			const css_selector *s = rs->selectors[i];
+-
+-			do {
+-				const css_selector_detail *d = &s->data;
+-
+-				bytes += sizeof(css_selector);
+-
+-				while (d->next) {
+-					bytes += sizeof(css_selector_detail);
+-					d++;
+-				}
+-
+-				s = s->combinator;
+-			} while (s != NULL);
+-		}
++		for (i = 0; i < r->items; i++)
++			bytes += selector_size(rs->selectors[i]);
+ 
+ 		if (rs->style != NULL)
+ 			bytes += (rs->style->used * sizeof(css_code_t));
+@@ -1704,21 +1704,7 @@
+ 			bytes += sizeof(css_font_face);
+ 	} else if (r->type == CSS_RULE_PAGE) {
+ 		const css_rule_page *rp = (const css_rule_page *) r;
+-		const css_selector *s = rp->selector;
+-
+-		/* Process selector chain */
+-		while (s != NULL) {
+-			const css_selector_detail *d = &s->data;
+-
+-			bytes += sizeof(css_selector);
+-
+-			while (d->next) {
+-				bytes += sizeof(css_selector_detail);
+-				d++;
+-			}
+-
+-			s = s->combinator;
+-		}
++		bytes += selector_size(rp->selector);
+ 
+ 		if (rp->style != NULL)
+ 			bytes += (rp->style->used * sizeof(css_code_t));
+--- a/src/parse/language.h
++++ b/src/parse/language.h
+@@ -30,6 +30,8 @@
+  * Context for a CSS language parser
+  */
+ typedef struct css_language {
++	unsigned selector_depth, selector_work;
++	bool query_selectors, supports_selector;
+ 	css_stylesheet *sheet;		/**< The stylesheet to parse for */
+ 
+ #define STACK_CHUNK 32
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -148,6 +148,9 @@
+ 
+ 	c->sheet = sheet;
+ 	c->state = CHARSET_PERMITTED;
++	c->selector_depth = 0;
++	c->query_selectors = false;
++	c->supports_selector = false;
+ 	c->default_namespace = NULL;
+ 	c->namespaces = NULL;
+ 	c->num_namespaces = 0;
+@@ -389,7 +392,9 @@
+ 					css_rule *rule;
+ 					err = css__stylesheet_rule_create(c->sheet, CSS_RULE_SELECTOR, &rule);
+ 					if (err == CSS_OK) {
++						c->supports_selector = true;
+ 						err = parseSelectorList(c, arg, rule);
++						c->supports_selector = false;
+ 						css__stylesheet_rule_destroy(c->sheet, rule);
+ 					}
+ 				}
+@@ -1152,6 +1157,7 @@
+ 		return CSS_INVALID;
+ 
+ 	if (tokenIsChar(token, '|')) {
++		if (c->query_selectors) return CSS_INVALID;
+ 		token = parserutils_vector_iterate(vector, ctx);
+ 	} else {
+ 		const css_token *temp;
+@@ -1169,6 +1175,7 @@
+ 	if (token == NULL || token->type != CSS_TOKEN_IDENT)
+ 		return CSS_INVALID;
+ 
++	if (c->query_selectors && prefix) return CSS_INVALID;
+ 	error = lookupNamespace(c, prefix, &qname.ns);
+ 	if (error != CSS_OK)
+ 		return error;
+@@ -1419,6 +1426,101 @@
+ 	consumeWhitespace(vector, ctx);
+ 
+ 	return CSS_OK;
++}
++
++static css_error selector_limit_error(const css_language *c)
++{
++	/* Drop an oversized stylesheet selector; DOM queries report the limit. */
++	return c->query_selectors ? CSS_NOMEM : CSS_INVALID;
++}
++
++/* Parse one top-level branch with the ordinary complex-selector grammar.
++ * Syntax failures are local to this branch; allocation errors propagate. */
++static css_error append_branch(css_language *c, parserutils_vector *tokens,
++		css_selector_list *list, bool zero_specificity)
++{
++	int32_t pos = 0;
++	css_selector *selector = NULL;
++	consumeWhitespace(tokens, &pos);
++	css_error err = parseSelector(c, tokens, &pos, &selector);
++	if (err == CSS_OK && parserutils_vector_peek(tokens, pos))
++		err = CSS_INVALID;
++	if (err == CSS_OK) {
++		unsigned depth = 0;
++		for (css_selector *s = selector; s; s = s->combinator) {
++			if (++depth > 64) { err = selector_limit_error(c); break; }
++			for (const css_selector_detail *d = &s->data; d; d = d->next ? d + 1 : NULL) {
++				if (d->type == CSS_SELECTOR_PSEUDO_ELEMENT)
++					err = CSS_INVALID;
++			}
++		}
++	}
++	if (err == CSS_OK) {
++		css_selector **branches = realloc(list->branches,
++				(list->count + 1) * sizeof(*branches));
++		if (branches) {
++			list->branches = branches;
++			list->branches[list->count++] = selector;
++			if (!zero_specificity && list->specificity < selector->specificity)
++				list->specificity = selector->specificity;
++			return CSS_OK;
++		}
++		err = CSS_NOMEM;
++	}
++	if (selector) css__stylesheet_selector_destroy(c->sheet, selector);
++	return err == CSS_INVALID && !c->supports_selector ? CSS_OK : err;
++}
++
++static css_error parse_forgiving_list(css_language *c, const parserutils_vector *input,
++		int32_t *pos, bool zero_specificity, css_selector_list **result)
++{
++	if (c->selector_depth >= 16) return selector_limit_error(c);
++	if (!c->selector_depth) c->selector_work = 8192;
++	css_selector_list *list = calloc(1, sizeof(*list));
++	if (!list) return CSS_NOMEM;
++	c->selector_depth++;
++	css_error err = CSS_OK;
++	unsigned branches = 0;
++	bool closed = false;
++	while (!closed && err == CSS_OK) {
++		if (++branches > 128) { err = selector_limit_error(c); break; }
++		parserutils_vector *arg;
++		parserutils_error pe = parserutils_vector_create(sizeof(css_token), 8, &arg);
++		if (pe != PARSERUTILS_OK) { err = css_error_from_parserutils_error(pe); break; }
++		/* Keep commas inside a CSS function, attribute or block inside its
++		 * branch, even if its selector syntax is unknown. */
++		char closers[64];
++		unsigned depth = 0;
++		for (;;) {
++			const css_token *t = parserutils_vector_iterate(input, pos);
++			if (!t) { err = CSS_INVALID; break; }
++			if (!c->selector_work) { err = selector_limit_error(c); break; }
++			c->selector_work--;
++			if (!depth && (tokenIsChar(t, ',') || tokenIsChar(t, ')'))) {
++				closed = tokenIsChar(t, ')');
++				int32_t first = 0;
++				consumeWhitespace(arg, &first);
++				if (!closed || branches > 1 || parserutils_vector_peek(arg, first))
++					err = append_branch(c, arg, list, zero_specificity);
++				break;
++			}
++			if (depth && tokenIsChar(t, closers[depth - 1])) {
++				depth--;
++			} else if (t->type == CSS_TOKEN_FUNCTION || tokenIsChar(t, '(') ||
++					tokenIsChar(t, '[') || tokenIsChar(t, '{')) {
++				if (depth == sizeof(closers)) { err = selector_limit_error(c); break; }
++				closers[depth++] = tokenIsChar(t, '[') ? ']' : tokenIsChar(t, '{') ? '}' : ')';
++			}
++			css_token copy = *t; /* input owns the interned strings */
++			pe = parserutils_vector_append(arg, &copy);
++			if (pe != PARSERUTILS_OK) { err = css_error_from_parserutils_error(pe); break; }
++		}
++		parserutils_vector_destroy(arg);
++	}
++	c->selector_depth--;
++	if (err != CSS_OK) css__selector_list_destroy(c->sheet, list);
++	else *result = list;
++	return err;
+ }
+ 
+ css_error parsePseudo(css_language *c, const parserutils_vector *vector,
+@@ -1498,6 +1600,15 @@
+ 	qname.ns = NULL;
+ 	qname.name = token->idata;
+ 
++	if (supports_word(token, "is") || supports_word(token, "where")) {
++		if (require_element || token->type != CSS_TOKEN_FUNCTION) return CSS_INVALID;
++		error = parse_forgiving_list(c, vector, ctx, supports_word(token, "where"),
++				&detail_value.list);
++		if (error != CSS_OK) return error;
++		return css__stylesheet_selector_detail_init(c->sheet, CSS_SELECTOR_PSEUDO_CLASS,
++				&qname, detail_value, CSS_SELECTOR_DETAIL_VALUE_LIST, false, specific);
++	}
++
+ 	/* Search lut for selector type */
+ 	for (lut_idx = 0; lut_idx < N_ELEMENTS(pseudo_lut); lut_idx++) {
+ 		if ((lwc_string_caseless_isequal(qname.name,
+@@ -1520,6 +1631,11 @@
+ 	if (in_not && (type == CSS_SELECTOR_PSEUDO_ELEMENT ||
+ 			pseudo_lut[lut_idx].index == NOT))
+ 		return CSS_INVALID;
++
++	int index = pseudo_lut[lut_idx].index;
++	bool function = index == LANG || index == NOT || index == NTH_CHILD ||
++			index == NTH_LAST_CHILD || index == NTH_OF_TYPE || index == NTH_LAST_OF_TYPE;
++	if (function != (token->type == CSS_TOKEN_FUNCTION)) return CSS_INVALID;
+ 
+ 	if (token->type == CSS_TOKEN_FUNCTION) {
+ 		int fun_type = pseudo_lut[lut_idx].index;
+@@ -1593,8 +1709,11 @@
+ 		}
+ 
+ 		token = parserutils_vector_iterate(vector, ctx);
+-		if (token == NULL || tokenIsChar(token, ')') == false)
++		if (token == NULL || tokenIsChar(token, ')') == false) {
++			if (value_type == CSS_SELECTOR_DETAIL_VALUE_LIST)
++				css__selector_list_destroy(c->sheet, detail_value.list);
+ 			return CSS_INVALID;
++		}
+ 	}
+ 
+ 	return css__stylesheet_selector_detail_init(c->sheet,
+@@ -1668,8 +1787,10 @@
+ 	if (error != CSS_OK)
+ 		return error;
+ 
+-	return css__stylesheet_selector_append_specific(c->sheet, parent,
+-			&specific);
++	error = css__stylesheet_selector_append_specific(c->sheet, parent, &specific);
++	if (error != CSS_OK && specific.value_type == CSS_SELECTOR_DETAIL_VALUE_LIST)
++		css__selector_list_destroy(c->sheet, specific.value.list);
++	return error;
+ }
+ 
+ css_error parseSelectorSpecifics(css_language *c,
+@@ -1719,6 +1840,7 @@
+ 	}
+ 
+ 	if (token != NULL && tokenIsChar(token, '|')) {
++		if (c->query_selectors) return CSS_INVALID;
+ 		/* Have namespace prefix */
+ 		parserutils_vector_iterate(vector, ctx);
+ 
+@@ -1930,11 +2052,9 @@
+     css_rule *rule = NULL;
+     css_error err = css__stylesheet_rule_create(c->sheet, CSS_RULE_SELECTOR, &rule);
+     if (err != CSS_OK) return err;
+-    /* Namespace prefixes cannot be resolved by the DOM query API. */
+-    for (int32_t i = 0; parserutils_vector_peek(tokens, i); ++i) {
+-        if (tokenIsChar(parserutils_vector_peek(tokens, i), '|')) { err = CSS_INVALID; break; }
+-    }
+-    if (err == CSS_OK) err = parseSelectorList(c, tokens, rule);
++    c->query_selectors = true;
++    err = parseSelectorList(c, tokens, rule);
++    c->query_selectors = false;
+     if (err == CSS_OK) {
+         const css_rule_selector *list = (const css_rule_selector *)rule;
+         if (rule->items > 128) err = CSS_NOMEM;
+--- a/src/select/select.h
++++ b/src/select/select.h
+@@ -68,6 +68,9 @@
+  * Selection state
+  */
+ typedef struct css_select_state {
++	size_t *selector_budget;     /**< Shared by nested functional selectors */
++	unsigned selector_depth;
++	bool selector_limit;
+ 	void *query_scope; /**< Scoping element for DOM selector queries */
+ 	bool collect_variables;
+ 	void *node;			/* Node we're selecting for */
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -2167,7 +2167,13 @@
+ 		assert(selector != NULL);
+ 
+ 		/* Match and handle the selector chain */
++		size_t budget = 65536;
++		state->selector_budget = &budget;
++		state->selector_depth = 0;
++		state->selector_limit = false;
+ 		error = match_selector_chain(ctx, selector, state);
++		/* Discard an over-budget selector, leaving unrelated style rules usable. */
++		if (error != CSS_OK && state->selector_limit) error = CSS_OK;
+ 		if (error != CSS_OK)
+ 			goto cleanup;
+ 
+@@ -2561,7 +2567,7 @@
+ static css_error query_chain(css_select_ctx *ctx, const css_selector *selector,
+         css_select_state *state, void *node, size_t *budget, unsigned depth, bool *matched)
+ {
+-    if (!*budget || depth >= 64) return CSS_NOMEM;
++    if (!*budget || depth >= 64) { state->selector_limit = true; return CSS_NOMEM; }
+     --*budget;
+     bool named = false;
+     *matched = false;
+@@ -2569,11 +2575,14 @@
+     if (err != CSS_OK || !named) return err;
+     /* Charge every condition tested, including unsuccessful candidates. */
+     for (const css_selector_detail *detail = &selector->data; detail->next; ++detail) {
+-        if (!*budget) return CSS_NOMEM;
++        if (!*budget) { state->selector_limit = true; return CSS_NOMEM; }
+         --*budget;
+     }
+     css_pseudo_element pseudo;
++    unsigned previous_depth = state->selector_depth;
++    state->selector_depth = depth + 1;
+     err = match_details(ctx, node, &selector->data, state, matched, &pseudo);
++    state->selector_depth = previous_depth;
+     if (err != CSS_OK || !*matched) return err;
+     if (pseudo != CSS_PSEUDO_ELEMENT_NONE) { *matched = false; return CSS_OK; }
+     if (!selector->combinator) return CSS_OK;
+@@ -2606,6 +2615,9 @@
+     state.handler = handler;
+     state.pw = pw;
+     state.query_scope = scope;
++    state.selector_budget = budget;
++    state.selector_depth = 0;
++    state.selector_limit = false;
+     *matched = false;
+     for (size_t i = 0; i < rule->base.items && !*matched; ++i) {
+         css_error err = query_chain(ctx, rule->selectors[i], &state, node, budget, 0, matched);
+@@ -2658,6 +2670,17 @@
+ 				detail->qname.name, match);
+ 		break;
+ 	case CSS_SELECTOR_PSEUDO_CLASS:
++		if (detail->value_type == CSS_SELECTOR_DETAIL_VALUE_LIST) {
++			const css_selector_list *list = detail->value.list;
++			*match = false;
++			add_node_flags(node, state, flags);
++			for (size_t i = 0; i < list->count && !*match; i++) {
++				error = query_chain(ctx, list->branches[i], state, node,
++						state->selector_budget, state->selector_depth, match);
++				if (error != CSS_OK) return error;
++			}
++			break;
++		}
+ 		error = state->handler->node_is_root(state->pw, node, &is_root);
+ 		if (error != CSS_OK)
+ 			return error;

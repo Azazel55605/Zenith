@@ -40,6 +40,7 @@ nserror nsurl_create(const char *s, nsurl **out)
     *out = (nsurl *)destination;
     return NSERROR_OK;
 }
+nserror netsurf_nsurl_to_path(nsurl *url, char **out) { (void)url; *out = NULL; return NSERROR_BAD_URL; }
 nserror netsurf_path_to_nsurl(const char *s, nsurl **out) { return nsurl_create(s, out); }
 void nsurl_unref(nsurl *url) { assert(url == (nsurl *)destination); }
 nsurl *nsurl_ref(nsurl *url) { return url; }
@@ -61,7 +62,16 @@ bool nsurl_has_component(const nsurl *url, nsurl_component part)
                                   nsurl_get_scheme_type(url) == NSURL_SCHEME_HTTP);
 }
 void browser_window_revoke_scripts(struct browser_window *bw) { (void)bw; }
-bool html_page_restricts_scripts(struct hlcache_handle *h) { (void)h; return false; }
+enum html_script_policy html_get_script_policy(struct hlcache_handle *h)
+{
+    (void)h;
+    return HTML_SCRIPT_POLICY_UNRESTRICTED;
+}
+struct html_script_errors html_get_script_errors(struct hlcache_handle *h)
+{
+    (void)h;
+    return (struct html_script_errors){0};
+}
 const char *nsurl_access(const nsurl *url) { return (const char *)url; }
 size_t nsurl_length(const nsurl *url) { return strlen(nsurl_access(url)); }
 static nsurl *loaded;

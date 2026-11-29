@@ -1,0 +1,229 @@
+--- a/content/handlers/javascript/duktape/duktape.c
++++ b/content/handlers/javascript/duktape/duktape.c
+@@ -4512,6 +4512,7 @@
+ #define DUK_RE_FLAG_GLOBAL      (1U << 0)
+ #define DUK_RE_FLAG_IGNORE_CASE (1U << 1)
+ #define DUK_RE_FLAG_MULTILINE   (1U << 2)
++#define DUK_RE_FLAG_UNICODE     (1U << 3)
+ 
+ struct duk_re_matcher_ctx {
+ 	duk_hthread *thr;
+@@ -42620,7 +42621,9 @@
+ 	if (duk_get_prop_stridx_boolean(thr, 0, DUK_STRIDX_MULTILINE, NULL)) {
+ 		*p++ = DUK_ASC_LC_M;
+ 	}
+-	/* .unicode: to be added */
++	duk_get_prop_string(thr, 0, "unicode");
++	if (duk_to_boolean(thr, -1)) *p++ = DUK_ASC_LC_U;
++	duk_pop(thr);
+ 	/* .sticky: to be added */
+ 	*p++ = DUK_ASC_NUL;
+ 	DUK_ASSERT((duk_size_t) (p - buf) <= sizeof(buf));
+@@ -42678,16 +42681,10 @@
+ 		duk_push_boolean(thr, (re_flags & DUK_RE_FLAG_MULTILINE));
+ 		break;
+ 	}
+-#if 0
+-	/* Don't provide until implemented to avoid interfering with feature
+-	 * detection in user code.
+-	 */
+-	case 3:    /* sticky */
+-	case 4: {  /* unicode */
+-		duk_push_false(thr);
++	case 4: { /* unicode */
++		duk_push_boolean(thr, (re_flags & DUK_RE_FLAG_UNICODE));
+ 		break;
+ 	}
+-#endif
+ 	default: { /* source */
+ 		/* leave 'source' on top */
+ 		break;
+@@ -42722,6 +42719,10 @@
+ /*
+  *  Helpers
+  */
++
++#if defined(DUK_USE_REGEXP_SUPPORT)
++#include "quickjs-regexp/string-helpers.inc"
++#endif
+ 
+ DUK_LOCAL duk_hstring *duk__str_tostring_notregexp(duk_hthread *thr, duk_idx_t idx) {
+ 	duk_hstring *h;
+@@ -43259,6 +43260,7 @@
+ 	if (h_re) {
+ #if defined(DUK_USE_REGEXP_SUPPORT)
+ 		is_regexp = 1;
++		h_input = zenith_regexp_text(thr, 2);
+ 		is_global = duk_get_prop_stridx_boolean(thr, 0, DUK_STRIDX_GLOBAL, NULL);
+ 
+ 		if (is_global) {
+@@ -43351,7 +43353,7 @@
+ 				                     (long) last_index,
+ 				                     (long) (last_index + 1)));
+ 				duk_pop(thr);
+-				duk_push_uint(thr, (duk_uint_t) (last_index + 1));
++				duk_push_uint(thr, zenith_regexp_advance(thr, 2, last_index));
+ 				duk_put_prop_stridx_short(thr, 0, DUK_STRIDX_LAST_INDEX);
+ 			}
+ 
+@@ -43452,7 +43454,14 @@
+ 			duk_push_uint(thr, (duk_uint_t) match_start_coff);
+ 			duk_dup_2(thr);
+ 
+-			/* [ ... replacer match [captures] match_char_offset input ] */
++			#if defined(DUK_USE_REGEXP_SUPPORT)
++			if (is_regexp && zenith_regexp_unicode(thr)) {
++				duk_get_prop_string(thr, 4, "groups");
++				if (duk_is_undefined(thr, -1)) duk_pop(thr);
++			}
++#endif
++
++			/* [ ... replacer match [captures] match_char_offset input [groups] ] */
+ 
+ 			duk_call(thr, duk_get_top(thr) - idx_args);
+ 			h_repl = duk_to_hstring_m1(thr); /* -> [ ... repl_value ] */
+@@ -43520,6 +43529,23 @@
+ 				default: {
+ #if defined(DUK_USE_REGEXP_SUPPORT)
+ 					duk_int_t capnum, captmp, capadv;
++					if (is_regexp && ch2 == '<' && zenith_regexp_unicode(thr)) {
++						const duk_uint8_t *close = memchr(r + 1, '>', left - 1);
++						if (close) {
++							duk_get_prop_string(thr, 4, "groups");
++							if (duk_is_object(thr, -1)) {
++								duk_get_prop_lstring(thr, -1, (const char *)r + 1, close - r - 1);
++								if (duk_is_string(thr, -1)) {
++									duk_hstring *value = duk_known_hstring(thr, -1);
++									DUK_BW_WRITE_ENSURE_HSTRING(thr, bw, value);
++								}
++								duk_pop_2(thr);
++								r = close + 1;
++								continue;
++							}
++							duk_pop(thr);
++						}
++					}
+ 					/* XXX: optional check, match_caps is zero if no regexp,
+ 					 * so dollar will be interpreted literally anyway.
+ 					 */
+@@ -43658,6 +43684,7 @@
+ 		duk_replace(thr, 0);
+ 		/* lastIndex is initialized to zero by new RegExp() */
+ 		is_regexp = 1;
++		h_input = zenith_regexp_text(thr, 2);
+ #else
+ 		DUK_DCERROR_UNSUPPORTED(thr);
+ #endif
+@@ -43720,7 +43747,7 @@
+ 
+ 			/* empty match -> bump and continue */
+ 			if (prev_match_end_boff == match_end_boff) {
+-				duk_push_uint(thr, (duk_uint_t) (match_end_coff + 1));
++				duk_push_uint(thr, zenith_regexp_advance(thr, 2, match_end_coff));
+ 				duk_put_prop_stridx_short(thr, 0, DUK_STRIDX_LAST_INDEX);
+ 				duk_pop(thr);
+ 				continue;
+@@ -43957,7 +43984,7 @@
+ #if defined(DUK_USE_REGEXP_SUPPORT)
+ DUK_INTERNAL duk_ret_t duk_bi_string_prototype_match(duk_hthread *thr) {
+ 	duk_bool_t global;
+-	duk_int_t prev_last_index;
++
+ 	duk_int_t this_index;
+ 	duk_int_t arr_idx;
+ 
+@@ -43965,6 +43992,7 @@
+ 	(void) duk_push_this_coercible_to_string(thr);
+ 	duk__to_regexp_helper(thr, 0 /*index*/, 0 /*force_new*/);
+ 	global = duk_get_prop_stridx_boolean(thr, 0, DUK_STRIDX_GLOBAL, NULL);
++	(void)zenith_regexp_text(thr, 1);
+ 	DUK_ASSERT_TOP(thr, 2);
+ 
+ 	/* stack[0] = regexp
+@@ -43986,7 +44014,7 @@
+ 
+ 	/* [ regexp string res_arr ] */
+ 
+-	prev_last_index = 0;
++
+ 	arr_idx = 0;
+ 
+ 	for (;;) {
+@@ -44006,12 +44034,15 @@
+ 		this_index = duk_get_int(thr, -1);
+ 		duk_pop(thr);
+ 
+-		if (this_index == prev_last_index) {
+-			this_index++;
++		duk_get_prop_index(thr, -1, 0);
++		duk_bool_t empty = !duk_get_length(thr, -1);
++		duk_pop(thr);
++		if (empty) {
++			this_index = (duk_int_t)zenith_regexp_advance(thr, 1, (duk_uint_t)this_index);
+ 			duk_push_int(thr, this_index);
+ 			duk_put_prop_stridx_short(thr, 0, DUK_STRIDX_LAST_INDEX);
+ 		}
+-		prev_last_index = this_index;
++
+ 
+ 		duk_get_prop_index(thr, -1, 0); /* match string */
+ 		duk_put_prop_index(thr, 2, (duk_uarridx_t) arr_idx);
+@@ -65401,6 +65432,13 @@
+ 	/*
+ 	 *  Since built-ins are not often extended, compact them.
+ 	 */
++
++#if defined(DUK_USE_REGEXP_SUPPORT)
++	duk_push_literal(thr, "unicode");
++	duk_push_c_function_builtin_noconstruct(thr, duk_bi_regexp_prototype_shared_getter, 0);
++	duk_set_magic(thr, -1, 4);
++	duk_def_prop(thr, DUK_BIDX_REGEXP_PROTOTYPE, DUK_DEFPROP_HAVE_GETTER | DUK_DEFPROP_SET_CONFIGURABLE);
++#endif
+ 
+ 	DUK_DD(DUK_DDPRINT("compact built-ins"));
+ 	for (i = 0; i < DUK_NUM_ALL_BUILTINS; i++) {
+@@ -91657,6 +91695,8 @@
+  *  Flags parsing (see E5 Section 15.10.4.1).
+  */
+ 
++#include "quickjs-regexp/zenith-duktape.inc"
++
+ DUK_LOCAL duk_uint32_t duk__parse_regexp_flags(duk_hthread *thr, duk_hstring *h) {
+ 	const duk_uint8_t *p;
+ 	const duk_uint8_t *p_end;
+@@ -91682,6 +91722,11 @@
+ 				goto flags_error;
+ 			}
+ 			flags |= DUK_RE_FLAG_IGNORE_CASE;
++			break;
++		}
++		case (duk_uint8_t) 'u': {
++			if (flags & DUK_RE_FLAG_UNICODE) goto flags_error;
++			flags |= DUK_RE_FLAG_UNICODE;
+ 			break;
+ 		}
+ 		case (duk_uint8_t) 'm': {
+@@ -91827,6 +91872,12 @@
+ 	re_ctx.lex.token_limit = DUK_RE_COMPILE_TOKEN_LIMIT;
+ 	re_ctx.recursion_limit = DUK_USE_REGEXP_COMPILER_RECLIMIT;
+ 	re_ctx.re_flags = duk__parse_regexp_flags(thr, h_flags);
++	if (re_ctx.re_flags & DUK_RE_FLAG_UNICODE) {
++		zenith_regexp_compile(thr, h_pattern, re_ctx.re_flags);
++		duk_remove(thr, -4); /* pattern */
++		duk_remove(thr, -3); /* flags */
++		return;
++	}
+ 
+ 	DUK_BW_INIT_PUSHBUF(thr, &re_ctx.bw, DUK__RE_INITIAL_BUFSIZE);
+ 
+@@ -92695,6 +92746,10 @@
+ 	h_bytecode =
+ 	    duk_require_hstring(thr, -1); /* no regexp instance should exist without a non-configurable bytecode property */
+ 	DUK_ASSERT(h_bytecode != NULL);
++	if (DUK_HSTRING_GET_DATA(h_bytecode)[0] & DUK_RE_FLAG_UNICODE) {
++		zenith_regexp_match(thr, h_input, DUK_HSTRING_GET_DATA(h_bytecode), force_global);
++		return;
++	}
+ 
+ 	/*
+ 	 *  Basic context initialization.

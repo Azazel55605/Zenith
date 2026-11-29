@@ -44,4 +44,7 @@ bool css_grid_set_has(const char *names, uint32_t set, const char *name, size_t 
 uint8_t css_computed_justify_items(const css_computed_style *style);
 uint8_t css_computed_justify_self(const css_computed_style *style);
 uint8_t css_computed_row_gap(const css_computed_style *style, css_fixed *length, css_unit *unit);
+/* Input mask: width, height, inline size and block size. Return physical axes. */
+bool css_size_container(const css_computed_style *style, lwc_string *name, unsigned *axes, bool *vertical);
+
 #endif

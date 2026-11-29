@@ -1,0 +1,62 @@
+--- a/src/tokeniser/tokeniser.c
++++ b/src/tokeniser/tokeniser.c
+@@ -8,6 +8,8 @@
+ #include <assert.h>
+ #include <stdbool.h>
+ #include <string.h>
++#include <stdint.h>
++#include "utils/string.h"
+ 
+ #include <stdio.h>
+ 
+@@ -3244,6 +3246,7 @@
+ 	}
+ 
+ 
++	bool duplicates = false;
+ 	/* Discard duplicate attributes */
+ 	for (i = 0; i < n_attributes; i++) {
+ 		for (j = 0; j < n_attributes; j++) {
+@@ -3260,6 +3263,7 @@
+ 			}
+ 
+ 			assert(i < j);
++			duplicates = true;
+ 
+ 			/* Calculate amount to move */
+ 			move = (n_attributes - 1 - j) *
+@@ -3275,6 +3279,34 @@
+ 
+ 			/* And reduce the number of attributes */
+ 			n_attributes--;
++		}
++	}
++
++	/* A token with duplicate attributes or tag-shaped attribute text is
++	 * not nonceable. Check before the tree builder discards that evidence. */
++	hubbub_attribute *nonce = NULL;
++	for (i = 0; i < n_attributes; i++) {
++		if (attrs[i].name.len == 5 && !memcmp(attrs[i].name.ptr, "nonce", 5)) {
++			nonce = &attrs[i];
++			break;
++		}
++	}
++	if (nonce) {
++		if (duplicates) nonce->value.len = 0;
++		for (i = 0; i < n_attributes && nonce->value.len; i++) {
++			const hubbub_string parts[] = { attrs[i].name, attrs[i].value };
++			for (size_t k = 0; k < 2; k++) {
++				for (size_t pos = 0; pos < parts[k].len; pos++) {
++					if (parts[k].ptr[pos] != '<') continue;
++					const uint8_t *s = parts[k].ptr + pos;
++					size_t left = parts[k].len - pos;
++					if ((left >= 7 && hubbub_string_match_ci(s, 7, (const uint8_t *)"<script", 7)) ||
++					    (left >= 6 && hubbub_string_match_ci(s, 6, (const uint8_t *)"<style", 6))) {
++						nonce->value.len = 0;
++						break;
++					}
++				}
++			}
+ 		}
+ 	}
+ 

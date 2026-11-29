@@ -1,10 +1,10 @@
-# Nebula tabs (plan)
+# Nebula tabs
 
 [Nebula](BROWSER.md) · [Tabs concept](../design/browser-tabs-concept.svg) · [First concept](../design/browser-concept.svg) · [Master roadmap](../ROADMAP.md)
 
 Nebula implements B5 with tabs in a shared window. Regenerate the sheet with `python3 tools/design/browser-tabs-concept.py`.
 
-## Implemented in the 0.2.0 source tag
+## Window and tab behavior
 
 `userland/netsurf/frontend.c` implements T0–T3 and most of T4.
 
@@ -18,7 +18,7 @@ Nebula implements B5 with tabs in a shared window. Regenerate the sheet with `py
 - Middle-click a link to open it in a background tab. Ctrl+click and "Open in new tab" in the link menu do the same, and `target=_blank` opens a foreground tab.
 - Middle-click a row to close it. Drag rows to reorder them. Right-click a row for the tab menu.
 - The last 8 closed tabs can be reopened.
-- Past 8 live tabs, the least recently used one sleeps and wakes at its address and scroll position.
+- Opening a third live tab puts the least recently used background renderer to sleep. Its tab retains its URL and scroll position.
 
 **Testing**
 - `tools/netsurf/test-frontend.py` covers creating, switching and closing tabs, reopening, the order, sleeping, the 16-tab cap, the rail and the hidden sidebar. It also runs the real-engine navigation through the inset.
@@ -79,9 +79,9 @@ The window title follows the active tab ("Page title — Nebula").
 
 ## Engine and state
 
-The NetSurf core already supports several browser windows. It calls `gui_window_table.create(bw, existing, flags)` with `GW_CREATE_TAB` and `GW_CREATE_FOREGROUND`, and `browser_window_create` accepts `BW_CREATE_TAB | BW_CREATE_FOREGROUND`. Today `frontend.c` has one static `struct gui_window` holding both the window and the page.
+The NetSurf core supports several browser windows. It calls `gui_window_table.create(bw, existing, flags)` with `GW_CREATE_TAB` and `GW_CREATE_FOREGROUND`. The coordinator owns the desktop surface. Each of its two live tabs runs its own NetSurf event loop in a protected native child process.
 
-**T0** splits that state in two:
+**T0** split that state in two:
 - **`struct nebula_window`**, once per process:
   - the zui, the handle, the materials and the popovers;
   - the profile (bookmarks, history), the suggestions and the clipboard;
@@ -99,22 +99,22 @@ Core callbacks address a tab:
 
 **Sleeping**
 - A sleeping tab keeps its `gui_window` and its URL, and records its scroll position in its local history.
-- Its `browser_window` is destroyed. Selecting the tab creates a new one at the saved URL and restores the scroll once the content arrives.
+- Its renderer and `browser_window` are destroyed. Selecting the tab creates a new one at the saved URL and restores the scroll once the content arrives.
 - The core cannot save a tab's back/forward list, so a tab woken from sleep starts with a one-entry history. Rows say "Sleeping" so this is not a surprise.
 
-## Network and memory
+## Renderer processes
 
-**Network**
-- `zenith-native-browser-network-abi` 1.0 lets a live interactive window open sockets throughout its session, one at a time.
-- `userland/netsurf/fetch.c` runs one fetch and leaves the rest queued in the core. Tabs therefore share one socket.
-- T4 moves the active tab's queued fetches ahead of background ones when a fetch slot opens. The core does not record which window a fetch belongs to, so T4 starts by measuring whether its queue can be reordered, or the fetcher has to pick from it.
-- A second live socket per process is a kernel question for later. Do not count on it.
+The coordinator owns the desktop surface, toolbar, tabs, bookmarks, visit history and JavaScript permission decisions. Each live renderer starts the same signed image with `--renderer` and owns its document, style, layout, raster and JavaScript state. It reads its package assets and any local document explicitly selected by the user. The coordinator supplies the start page's bookmark and history snapshot. Renderers cannot write the profile or open a desktop window. [Protected process execution](../archive/2026-11-03/protected-process-migration.md)
 
-**Memory**
-- At most 16 tabs.
-- Past 8 live tabs, the least recently used one sleeps.
-- Native programs get no memory-pressure signal today. If one is added, every background tab sleeps when it fires. Until then, the 8-live-tab rule is the only limit.
-- T0 measures one tab's memory (layout plus decoded images) on the fixture pages to confirm these numbers.
+Input, viewport size, scroll, zoom and document state travel over bounded FIFO messages. Only the active tab sends pixels. It sends page-width strips of at most 128 KiB. The coordinator validates their size, order and viewport generation and swaps in the complete frame. A resize or tab switch invalidates the old frame. Browser chrome and the desktop framebuffer stay outside the renderer's raster. A failed renderer leaves its tab open with a Reload action. Closing the coordinator cancels its children.
+
+The browser supports 16 open tabs and two live renderers. Each live renderer admits up to two resource transfers. Kernel policy bounds network access and enforces TLS verification. The address bar shows a globe for a renderer-reported successful HTTPS document. Failed or mixed HTTPS pages show a warning. Directly attesting the main response in the coordinator is a separate requirement for a verified lock there.
+
+### Four-core fixture
+
+Run `tools/netsurf/renderer-smoke.py EVIDENCE --disk INSTALLED_TEST_DISK --elf MATCHING_ELF` against a disposable installed fixture with the signed package. The harness verifies the kernel, copies the disk and boots four CPUs. It holds a background tab's HTTP response, switches tabs and observes the foreground page scroll. It checks the three guest PIDs, cancels the waiting renderer, verifies the surviving page and reloads the stopped tab. The host integration fixture additionally suspends one renderer completely and checks that another navigates and paints.
+
+In local QEMU/TCG, the single-process baseline switched and painted in 6.36 s after the held response was released at 6 s. The first multiprocess candidate switched and painted in 0.70 s while the response was still held. These observations include input delivery and screenshot polling. The sampled coordinator and its two children ran on CPUs 3, 2 and 1. Whole-guest memory went from 86 to 111 MiB on that candidate and from 86 to 122 MiB on the earlier kernel/browser. Those are point samples. Single-page layout latency, peak memory, fine-grained damaged-region transfer and VMware acceptance have separate measurements.
 
 ## Stages
 
@@ -124,7 +124,7 @@ Core callbacks address a tab:
 | T1 | Sidebar tabs: New tab, close, switch, Ctrl+T/W/Tab/1–9, rows with title, host and loading arc, per-tab scroll, zoom, find and address | Host fixture: 3 tabs, switch keeps each tab's scroll and find. Guest: open, switch and close by keyboard and pointer |
 | T2 | Open in a new tab: middle-click, Ctrl+click, link menu item, `target=_blank`; background loading | Guest: a background tab finishes loading while another is shown; its row shows the arc, then its title |
 | T3 | Reorder by drag, Duplicate, Close other tabs, Reopen closed (8), rail under 820 px, hide the sidebar, favicons as tiles | Host fixture for the order and closed-tab ring; guest screenshot of rail mode |
-| T4 | Sleeping tabs, the 16-tab cap, active-first fetch order, optional session restore (`~/.nebula/session`, 16 URLs) | Guest: open 10 tabs, verify 2 sleep and wake at their position. Fetch order test on the host |
+| T4 | Sleeping tabs, the 16-tab cap, active-first fetch order, optional session restore (`~/.nebula/session`, 16 URLs) | Guest: verify two live renderers, a third tab sleeping and waking, and an independent foreground page while the other renderer waits |
 
 Not in scope: tab groups, pinned tabs, tabs moved between windows, and private tabs.
 
@@ -132,4 +132,4 @@ Not in scope: tab groups, pinned tabs, tabs moved between windows, and private t
 
 - Restore the last session at start: always, ask once, or never. The plan offers it as a menu setting, off by default.
 - Whether closing the last tab closes the window (the plan) or leaves an empty start page.
-- Favicons: NetSurf fetches them with `set_icon`, which uses the one shared socket. Fetch them only for the active tab, or not at all, and use initials.
+- Favicons currently use an initial. Decide when a background tab may fetch and cache a favicon within its resource budget.

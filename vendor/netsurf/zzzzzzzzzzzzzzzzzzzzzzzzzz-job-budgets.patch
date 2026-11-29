@@ -1,0 +1,69 @@
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -1025,7 +1025,7 @@
+ 
+ /* Private per-document promise slots and the FIFO used for both promise jobs
+  * and queueMicrotask callbacks. Queue entries cannot acquire page accessors. */
+-enum { JOB_CAPACITY = 4096, JOBS_PER_CHECKPOINT = 1024 };
++enum { JOB_CAPACITY = 4096, JOBS_PER_CHECKPOINT = 1024, JS_EXEC_TIMEOUT_MS = 500 };
+ #define JOB_QUEUE MAGIC(WindowMicrotasks)
+ #define PROMISE_SLOTS MAGIC(PromiseSlots)
+ #define PROMISE_INIT MAGIC(PromiseInit)
+@@ -1514,17 +1514,21 @@
+ static void dukky_checkpoint(jsthread *thread)
+ {
+ 	if (!thread->job_count || thread->heap->closed || thread->pending_destroy) return;
+-	jsheap *heap = dukky_begin_budget(thread->ctx);
++	jsheap *heap = thread->heap;
++	/* Each job is a separate invocation. Keep a separate deadline for the whole batch,
++	 * so earlier jobs cannot consume the next callback's execution budget. */
++	double yield_at = dukky_monotonic_ms() + JS_EXEC_TIMEOUT_MS;
+ 	unsigned limit = JOBS_PER_CHECKPOINT;
+ 	while (thread->job_count && limit-- && !heap->closed && !thread->pending_destroy) {
+ 		unsigned index = thread->job_head;
+ 		thread->job_head = (index + 1) % JOB_CAPACITY;
+ 		thread->job_count--;
++		dukky_begin_budget(thread->ctx);
+ 		if (duk_safe_call(thread->ctx, dukky_run_one_job, &index, 0, 0) != DUK_EXEC_SUCCESS)
+ 			thread->runtime_errors++;
+-		if (dukky_check_timeout(heap)) break;
+-	}
+-	heap->budget_depth--;
++		heap->budget_depth--;
++		if (dukky_monotonic_ms() >= yield_at) break;
++	}
+ 	if (thread->job_count && !heap->closed && !thread->pending_destroy && !thread->jobs_scheduled) {
+ 		/* Yield control for an oversized or self-replenishing chain. Keep
+ 		 * the remaining jobs in FIFO order and cancel this wake on close. */
+@@ -1572,7 +1576,6 @@
+ 
+ duk_bool_t dukky_check_timeout(void *udata)
+ {
+-#define JS_EXEC_TIMEOUT_MS 500
+ #define JS_CLASSIC_COMPILE_TIMEOUT_MS 30000
+ #define JS_CLASSIC_EXECUTION_MAX_MS 15000
+ 	jsheap *heap = (jsheap *) udata;
+@@ -1660,18 +1663,20 @@
+ 	unsigned count = thread->frame_count;
+ 	memcpy(handles, thread->frame_handles, count * sizeof(handles[0]));
+ 	dukky_enter_thread(thread);
+-	jsheap *heap = dukky_begin_budget(thread->ctx);
++	jsheap *heap = thread->heap;
++	double yield_at = now + JS_EXEC_TIMEOUT_MS;
+ 	for (unsigned n = 0; n < count && !heap->closed && !thread->pending_destroy; n++) {
+-		if (dukky_check_timeout(heap)) break;
++		if (n && dukky_monotonic_ms() >= yield_at) break;
+ 		sample.handle = handles[n];
+ 		unsigned i = dukky_frame_index(thread, sample.handle);
+ 		if (i == thread->frame_count) continue; /* cancelled during this frame */
+ 		dukky_remove_frame(thread, i);
++		dukky_begin_budget(thread->ctx);
+ 		if (duk_safe_call(thread->ctx, dukky_invoke_frame, &sample, 0, 0) != DUK_EXEC_SUCCESS)
+ 			thread->runtime_errors++;
++		heap->budget_depth--;
+ 		dukky_checkpoint(thread);
+ 	}
+-	heap->budget_depth--;
+ 	dukky_leave_thread(thread);
+ }
+ 

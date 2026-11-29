@@ -1,0 +1,73 @@
+--- a/src/core/document.h
++++ b/src/core/document.h
+@@ -48,8 +48,8 @@
+ 
+ 	dom_string *uri;		/**< The uri of this document */
+ 
+-	struct list_entry pending_nodes;
+-			/**< The deletion pending list */
++	struct list_entry pending_nodes;	/**< The deletion pending list */
++	bool finalising_tree;
+ 
+ 	dom_string *id_name;		/**< The ID attribute's name */
+ 
+--- a/src/core/document.c
++++ b/src/core/document.c
+@@ -144,6 +144,7 @@
+ 	}
+ 
+ 	list_init(&doc->pending_nodes);
++	doc->finalising_tree = false;
+ 
+ 	err = dom_string_create_interned((const uint8_t *) "id",
+ 					 SLEN("id"), &doc->id_name);
+@@ -296,8 +297,11 @@
+ /* Finalise the document */
+ bool _dom_document_finalise(dom_document *doc)
+ {
+-	/* Finalise base class, delete the tree in force */
++	/* Releasing a child can also release a detached template fragment.
++	 * Its pending-list callback must wait for this traversal to finish. */
++	doc->finalising_tree = true;
+ 	_dom_node_finalise(&doc->base);
++	doc->finalising_tree = false;
+ 
+ 	/* Now, the first_child and last_child should be null */
+ 	doc->base.first_child = NULL;
+@@ -1538,10 +1542,12 @@
+  */
+ void _dom_document_try_destroy(dom_document *doc)
+ {
+-	if (doc->base.base.refcnt != 0 || doc->base.parent != NULL)
++	if (doc->finalising_tree || doc->base.base.refcnt != 0 ||
++			doc->base.parent != NULL ||
++			doc->pending_nodes.next != &doc->pending_nodes)
+ 		return;
+ 
+-	_dom_document_destroy((dom_node_internal *) doc);
++	dom_node_destroy((dom_node_internal *) doc);
+ }
+ 
+ /**
+--- a/src/html/html_document.c
++++ b/src/html/html_document.c
+@@ -197,6 +197,10 @@
+ bool _dom_html_document_finalise(dom_html_document *doc)
+ {
+ 	int sidx;
++
++	/* Detached nodes still use their owner's HTML name tables. */
++	if (!_dom_document_finalise(&doc->base))
++		return false;
+ 	
+ 	if (doc->cookie != NULL)
+ 		dom_string_unref(doc->cookie);
+@@ -229,7 +233,7 @@
+ 		doc->elements = NULL;
+ 	}
+ 
+-	return _dom_document_finalise(&doc->base);
++	return true;
+ }
+ 
+ /* Destroy a HTMLDocument */

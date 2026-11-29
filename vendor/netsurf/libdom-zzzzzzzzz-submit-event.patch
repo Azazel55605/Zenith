@@ -1,0 +1,50 @@
+--- a/src/events/event.h
++++ b/src/events/event.h
+@@ -34,5 +34,6 @@
+ 	struct dom_event_path_entry *path; /* frozen during dispatch */
+ 	size_t path_length, path_index;
+-	bool composed, invoking_capture;
++	bool composed, invoking_capture, submit;
++	dom_event_target *submitter;
+ 	dom_string *type;	/**< The type of the event */
+ 	dom_event_target *target;	/**< The event target */
+--- a/include/dom/events/event.h
++++ b/include/dom/events/event.h
+@@ -24,4 +24,7 @@
+ void dom_event_set_composed(dom_event *event, bool composed);
+ bool dom_event_is_composed(dom_event *event);
++void dom_event_set_submitter(dom_event *event, dom_event_target *node);
++bool dom_event_is_submit(const dom_event *event);
++dom_event_target *dom_event_submitter(const dom_event *event);
+ bool dom_event_is_capturing(dom_event *event);
+ bool dom_event_immediate_propagation_stopped(dom_event *event);
+--- a/src/events/event.c
++++ b/src/events/event.c
+@@ -64,4 +64,6 @@
+ 	evt->timestamp = 0;
+ 	evt->timestamp_pending = false;
++	evt->submit = false;
++	evt->submitter = NULL;
+ 	evt->refcnt = 1;
+ 	evt->in_dispatch = false;
+@@ -75,4 +77,5 @@
+ void _dom_event_finalise(dom_event *evt)
+ {
++	dom_node_unref(evt->submitter);
+ 	dom_node_unref(evt->target);
+ 	if (evt->type != NULL)
+@@ -97,4 +100,14 @@
+ 	if (!evt->in_dispatch) evt->composed = composed;
+ }
++
++void dom_event_set_submitter(dom_event *evt, dom_event_target *node)
++{
++	dom_node_ref(node);
++	dom_node_unref(evt->submitter);
++	evt->submitter = node;
++	evt->submit = true;
++}
++bool dom_event_is_submit(const dom_event *evt) { return evt->submit; }
++dom_event_target *dom_event_submitter(const dom_event *evt) { return evt->submitter; }
+ 
+ bool dom_event_is_composed(dom_event *evt)

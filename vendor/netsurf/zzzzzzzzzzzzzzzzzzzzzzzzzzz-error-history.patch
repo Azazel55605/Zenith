@@ -1,0 +1,15 @@
+--- a/desktop/browser_history.c
++++ b/desktop/browser_history.c
+@@ -612,8 +612,10 @@
+ /* exported interface documented in desktop/browser_history.h */
+ bool browser_window_history_back_available(struct browser_window *bw)
+ {
+-	return (bw && bw->history && bw->history->current &&
+-			bw->history->current->back);
++	/* Internal error and authentication documents sit over the current
++	 * entry. Back already restores it, even on the first failed link. */
++	return bw && (bw->internal_nav ||
++			(bw->history && bw->history->current && bw->history->current->back));
+ }
+ 
+ 

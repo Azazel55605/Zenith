@@ -1,0 +1,170 @@
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -1859,7 +1859,7 @@
+ 	/* ... event */
+ }
+ 
+-static void dukky_push_handler_code_(duk_context *ctx, dom_string *name,
++static bool dukky_push_handler_code_(duk_context *ctx, dom_string *name,
+ 				     dom_event_target *et)
+ {
+ 	dom_string *onname, *val;
+@@ -1872,8 +1872,7 @@
+ 	 * which aren't directly stored in the HANDLER_MAGIC
+ 	 */
+ 	if (et == NULL) {
+-		duk_push_lstring(ctx, "", 0);
+-		return;
++		return false;
+ 	}
+ 
+ 	/* The rest of this assumes et is a proper event target and expands
+@@ -1882,31 +1881,28 @@
+ 	 */
+ 	exc = dom_node_get_node_type(et, &ntype);
+ 	if (exc != DOM_NO_ERR) {
+-		duk_push_lstring(ctx, "", 0);
+-		return;
++		return false;
+ 	}
+ 
+ 	if (ntype != DOM_ELEMENT_NODE) {
+-		duk_push_lstring(ctx, "", 0);
+-		return;
++		return false;
+ 	}
+ 
+ 	exc = dom_string_concat(corestring_dom_on, name, &onname);
+ 	if (exc != DOM_NO_ERR) {
+-		duk_push_lstring(ctx, "", 0);
+-		return;
++		return false;
+ 	}
+ 
+ 	exc = dom_element_get_attribute(ele, onname, &val);
+ 	if ((exc != DOM_NO_ERR) || (val == NULL)) {
+ 		dom_string_unref(onname);
+-		duk_push_lstring(ctx, "", 0);
+-		return;
++		return false;
+ 	}
+ 
+ 	dom_string_unref(onname);
+-	duk_push_lstring(ctx, dom_string_data(val), dom_string_length(val));
++	duk_push_lstring(ctx, dom_string_data(val), dom_string_byte_length(val));
+ 	dom_string_unref(val);
++	return true;
+ }
+ 
+ bool dukky_get_current_value_of_event_handler(duk_context *ctx,
+@@ -1922,17 +1918,20 @@
+ 	/* ... node handlers name */
+ 	duk_get_prop(ctx, -2);
+ 	/* ... node handlers handler? */
++	if (duk_is_null(ctx, -1)) {
++		/* An IDL assignment explicitly deactivated this handler. */
++		duk_pop_3(ctx);
++		return false;
++	}
+ 	if (duk_is_undefined(ctx, -1)) {
+ 		/* ... node handlers undefined */
+ 		duk_pop_2(ctx);
+ 		/* ... node */
+-		if (!dukky_heap(ctx)->inline_handlers_allowed) {
++		if (!dukky_heap(ctx)->inline_handlers_allowed ||
++		    !dukky_push_handler_code_(ctx, name, et)) {
+ 			duk_pop(ctx);
+ 			return false;
+ 		}
+-		dukky_push_handler_code_(ctx, name, et);
+-		/* ... node handlercode? */
+-		/* TODO: If this is null, clean up and propagate */
+ 		/* ... node handlercode */
+ 		/** @todo This is entirely wrong, but it's hard to get right */
+ 		duk_push_string(ctx, "function (event) {");
+@@ -2065,10 +2064,7 @@
+ 		/* ... err */
+ 		NSLOG(dukky, DEBUG,
+ 		      "OH NOES! An error running a callback.  Meh.");
+-		exc = dom_event_stop_immediate_propagation(evt);
+-		if (exc != DOM_NO_ERR)
+-			NSLOG(dukky, DEBUG,
+-			      "WORSE! could not stop propagation");
++		/* An exception in one listener does not stop DOM propagation. */
+ 		dukky_dump_error(ctx);
+ 		duk_pop(ctx);
+ 		/* ... */
+@@ -2431,7 +2427,7 @@
+ {
+ 	dom_exception exc;
+ 	dom_event *evt;
+-	dom_event_target *body;
++	dom_event_target *body = NULL;
+ 
+ 	NSLOG(dukky, DEBUG, "Event: %s (doc=%p, target=%p)", type, doc,
+ 	      target);
+@@ -2497,10 +2493,7 @@
+ 	dom_event_target_dispatch_event(thread->window_target, evt, &success);
+ 	thread->window_load = NULL;
+ 	if (thread->heap->closed) {
+-		js_event_cleanup(thread, evt);
+-		dom_event_unref(evt);
+-		dukky_leave_thread(thread);
+-		return true;
++		goto load_done;
+ 	}
+ 	/* ... */
+ 	duk_get_global_string(CTX, HANDLER_MAGIC);
+@@ -2509,6 +2502,10 @@
+ 	/* ... handlers "load" */
+ 	duk_get_prop(CTX, -2);
+ 	/* ... handlers handler? */
++	if (duk_is_null(CTX, -1)) {
++		duk_pop_2(CTX);
++		goto load_done;
++	}
+ 	if (duk_is_undefined(CTX, -1)) {
+ 		/* No handler here, *try* and retrieve a handler from
+ 		 * the body
+@@ -2516,10 +2513,9 @@
+ 		duk_pop(CTX);
+ 		/* ... handlers */
+ 		exc = dom_html_document_get_body(doc, &body);
+-		if (exc != DOM_NO_ERR) {
+-			dom_event_unref(evt);
+-			dukky_leave_thread(thread);
+-			return true;
++		if (exc != DOM_NO_ERR || !body) {
++			duk_pop(CTX);
++			goto load_done;
+ 		}
+ 		dukky_push_node(CTX, (struct dom_node *)body);
+ 		/* ... handlers bodynode */
+@@ -2529,9 +2525,7 @@
+ 			dom_node_unref(body);
+ 			/* ... handlers */
+ 			duk_pop(CTX);
+-			dom_event_unref(evt);
+-			dukky_leave_thread(thread);
+-			return true;
++			goto load_done;
+ 		}
+ 		/* Unref the body, we don't need it any more */
+ 		dom_node_unref(body);
+@@ -2555,14 +2549,11 @@
+ 		dukky_dump_error(CTX);
+ 		duk_pop(CTX);
+ 		/* ... */
+-		js_event_cleanup(thread, evt);
+-		dom_event_unref(evt);
+-		dukky_leave_thread(thread);
+-		return true;
++		goto load_done;
+ 	}
+ 	/* ... result */
+ 	duk_pop(CTX);
+-	/* ... */
++load_done:
+ 	js_event_cleanup(thread, evt);
+ 	dom_event_unref(evt);
+ 	dukky_leave_thread(thread);

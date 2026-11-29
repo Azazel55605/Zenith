@@ -1,0 +1,16 @@
+--- a/src/core/element.c
++++ b/src/core/element.c
+@@ -1350,12 +1350,11 @@
+ }
+ 
+ /* Overload function of Node, please refer src/core/node.c for detail */
+ dom_exception _dom_element_has_attributes(dom_node_internal *node, bool *result)
+ {
+-	UNUSED(node);
+-	*result = true;
++	*result = ((dom_element *)node)->attributes != NULL;
+ 
+ 	return DOM_NO_ERR;
+ }
+ 
+ /* For the following namespace related algorithm take a look at:

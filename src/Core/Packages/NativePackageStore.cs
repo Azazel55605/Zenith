@@ -112,13 +112,13 @@ internal sealed unsafe class NativePackageVerifier : IPackageSignatureVerifier
     public static bool ValidKey(byte[] publicKey)
     {
         byte[] pem = new byte[publicKey.Length + 1]; publicKey.CopyTo(pem, 0); byte[] hash = new byte[32];
-        fixed (byte* p = pem, h = hash) { return VerifyNative(p, (nuint)pem.Length, h, null, 0) == 0; }
+        fixed (byte* p = pem, h = hash) { lock (Zenith.Core.Network.TlsConnection.NativeGate) { return VerifyNative(p, (nuint)pem.Length, h, null, 0) == 0; } }
     }
     public bool Verify(byte[] publicKey, byte[] digest, byte[] signature)
     {
         byte[] pem = new byte[publicKey.Length + 1]; publicKey.CopyTo(pem, 0);
         fixed (byte* p = pem, hash = digest, sig = signature)
-        { return VerifyNative(p, (nuint)pem.Length, hash, sig, (nuint)signature.Length) == 0; }
+        { lock (Zenith.Core.Network.TlsConnection.NativeGate) { return VerifyNative(p, (nuint)pem.Length, hash, sig, (nuint)signature.Length) == 0; } }
     }
     [DllImport("*", EntryPoint = "zenith_pkg_verify")]
     private static extern int VerifyNative(byte* pem, nuint length, byte* hash, byte* signature, nuint signatureLength);

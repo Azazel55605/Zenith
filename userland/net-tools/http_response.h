@@ -12,10 +12,25 @@ struct response {
   unsigned long expected, received, remaining, trailer_bytes;
   unsigned int used, line_used, status, interim;
   int chunked, has_length, line_cr;
+#ifdef HTTP_ACCEPT_GZIP
+  int gzip, has_encoding;
+#endif
   enum chunk_phase phase;
 };
-static char header[8193], head_copy[8193], chunk_line[1024],
-    redirect_location[351];
+#ifndef HTTP_HEADER_BYTES
+#define HTTP_HEADER_BYTES 8192
+#endif
+#ifndef HTTP_HEADER_FIELDS
+/* Even an empty field "a:\r\n" occupies four bytes. */
+#define HTTP_HEADER_FIELDS (HTTP_HEADER_BYTES / 4)
+#endif
+#ifndef HTTP_LOCATION_BYTES
+#define HTTP_LOCATION_BYTES 350
+#endif
+struct http_workspace {
+  char header[HTTP_HEADER_BYTES + 1], head_copy[HTTP_HEADER_BYTES + 1];
+  char chunk_line[1024], redirect_location[HTTP_LOCATION_BYTES + 1];
+};
 
 static int token_char(unsigned char c) {
   if (c >= '0' && c <= '9')
@@ -58,31 +73,34 @@ static int redirect_status(unsigned code) {
   return code == 301 || code == 302 || code == 303 || code == 307 ||
          code == 308;
 }
-static int parse_headers(struct response *r, int head, int follow) {
-  header[r->used] = 0;
+static int parse_headers(struct response *r, struct http_workspace *buf, int head, int follow) {
+  buf->header[r->used] = 0;
   if (head)
     for (unsigned i = 0; i < r->used; i++)
-      head_copy[i] = header[i];
-  char *line = cut_line(header);
-  if (!line || len(header) < 12 || header[0] != 'H' || header[1] != 'T' ||
-      header[2] != 'T' || header[3] != 'P' || header[4] != '/' ||
-      header[5] != '1' || header[6] != '.' ||
-      (header[7] != '0' && header[7] != '1') || header[8] != ' ' ||
-      header[9] < '1' || header[9] > '5' || header[10] < '0' ||
-      header[10] > '9' || header[11] < '0' || header[11] > '9' ||
-      (header[12] && header[12] != ' '))
+      buf->head_copy[i] = buf->header[i];
+  char *line = cut_line(buf->header);
+  if (!line || len(buf->header) < 12 || buf->header[0] != 'H' || buf->header[1] != 'T' ||
+      buf->header[2] != 'T' || buf->header[3] != 'P' || buf->header[4] != '/' ||
+      buf->header[5] != '1' || buf->header[6] != '.' ||
+      (buf->header[7] != '0' && buf->header[7] != '1') || buf->header[8] != ' ' ||
+      buf->header[9] < '1' || buf->header[9] > '5' || buf->header[10] < '0' ||
+      buf->header[10] > '9' || buf->header[11] < '0' || buf->header[11] > '9' ||
+      (buf->header[12] && buf->header[12] != ' '))
     return failure("invalid HTTP status line");
-  for (char *p = header; *p; p++)
+  for (char *p = buf->header; *p; p++)
     if ((unsigned char)*p < 32 || (unsigned char)*p == 127)
       return failure("invalid HTTP status byte");
   r->status =
-      (header[9] - '0') * 100 + (header[10] - '0') * 10 + header[11] - '0';
+      (buf->header[9] - '0') * 100 + (buf->header[10] - '0') * 10 + buf->header[11] - '0';
+  unsigned int fields = 0;
   while (*line) {
     char *next = cut_line(line);
     if (!next)
       return failure("invalid HTTP header line");
     if (!*line)
       break;
+    if (++fields > HTTP_HEADER_FIELDS)
+      return failure("too many HTTP response header fields");
     char *v = field_value(line);
     if (!v)
       return failure("invalid HTTP header field");
@@ -94,16 +112,28 @@ static int parse_headers(struct response *r, int head, int follow) {
       if (r->chunked || !equal_i(v, "chunked"))
         return failure("unsupported Transfer-Encoding");
       r->chunked = 1;
+#ifdef HTTP_ACCEPT_GZIP
+    } else if (equal_i(line, "Content-Encoding") && !head && r->status >= 200 &&
+               r->status != 204 && r->status != 205 && r->status != 304 && !redirect_status(r->status)) {
+      if (r->has_encoding)
+        return failure("multiple HTTP content encodings are unsupported");
+      r->has_encoding = 1;
+      if (equal_i(v, "gzip") || equal_i(v, "x-gzip"))
+        r->gzip = 1;
+      else if (!equal_i(v, "identity"))
+        return failure("unsupported HTTP content encoding");
+#else
     } else if (equal_i(line, "Content-Encoding") && !head && r->status == 200 &&
                !equal_i(v, "identity")) {
       return failure("compressed HTTP bodies are unsupported");
+#endif
     } else if (follow && redirect_status(r->status) &&
                equal_i(line, "Location")) {
       unsigned long n = len(v);
-      if (!n || n > 350 || redirect_location[0])
+      if (!n || n >= sizeof(buf->redirect_location) || buf->redirect_location[0])
         return failure("invalid or duplicate redirect Location");
       for (unsigned long i = 0; i <= n; i++)
-        redirect_location[i] = v[i];
+        buf->redirect_location[i] = v[i];
     }
     line = next;
   }
@@ -118,8 +148,8 @@ static int hex_digit(unsigned char c) {
   c = lower(c);
   return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
 }
-static int chunk_size(struct response *r, unsigned long left) {
-  const char *p = chunk_line;
+static int chunk_size(struct response *r, struct http_workspace *buf, unsigned long left) {
+  const char *p = buf->chunk_line;
   unsigned long size = 0;
   if (hex_digit(*p) < 0)
     return failure("invalid HTTP chunk size");
@@ -172,7 +202,7 @@ static int chunk_size(struct response *r, unsigned long left) {
 
 /* Remove chunk framing in place and return contiguous payload bytes from this
  * read. */
-static int chunks(struct response *r, unsigned char *bytes, unsigned long count,
+static int chunks(struct response *r, struct http_workspace *buf, unsigned char *bytes, unsigned long count,
                   unsigned long limit, unsigned long *body_count) {
   unsigned long pos = 0, out = 0;
   while (pos < count) {
@@ -210,15 +240,15 @@ static int chunks(struct response *r, unsigned char *bytes, unsigned long count,
       if (r->line_cr) {
         if (c != '\n')
           return failure("invalid chunk line ending");
-        chunk_line[r->line_used] = 0;
+        buf->chunk_line[r->line_used] = 0;
         if (r->phase == CHUNK_SIZE) {
-          if (chunk_size(r, limit - r->received - out))
+          if (chunk_size(r, buf, limit - r->received - out))
             return 1;
         } else if (!r->line_used) {
           r->phase = CHUNK_END;
-        } else if (!field_value(chunk_line) ||
-                   equal_i(chunk_line, "Content-Length") ||
-                   equal_i(chunk_line, "Transfer-Encoding")) {
+        } else if (!field_value(buf->chunk_line) ||
+                   equal_i(buf->chunk_line, "Content-Length") ||
+                   equal_i(buf->chunk_line, "Transfer-Encoding")) {
           return failure("invalid HTTP trailer");
         }
         r->line_used = 0;
@@ -227,9 +257,9 @@ static int chunks(struct response *r, unsigned char *bytes, unsigned long count,
         r->line_cr = 1;
       } else {
         if ((c < 32 && c != '\t') || c >= 127 ||
-            r->line_used >= sizeof(chunk_line) - 1)
+            r->line_used >= sizeof(buf->chunk_line) - 1)
           return failure("invalid or oversized HTTP chunk line");
-        chunk_line[r->line_used++] = (char)c;
+        buf->chunk_line[r->line_used++] = (char)c;
       }
     }
   }

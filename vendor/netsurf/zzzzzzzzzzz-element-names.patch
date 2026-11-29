@@ -1,0 +1,60 @@
+--- a/content/handlers/javascript/duktape/netsurf.bnd
++++ b/content/handlers/javascript/duktape/netsurf.bnd
+@@ -64,6 +64,7 @@
+ #include "DOMSettableTokenList.bnd"
+ #include "NamedNodeMap.bnd"
+ #include "Element.bnd"
++#include "ElementNames.bnd"
+ #include "HTMLCollection.bnd"
+ #include "Location.bnd"
+ #include "Navigator.bnd"
+--- /dev/null
++++ b/content/handlers/javascript/duktape/ElementNames.bnd
+@@ -0,0 +1,47 @@
++getter Document::defaultView()
++%{
++        if (document_content(priv->parent.node)) duk_push_global_object(ctx);
++        else duk_push_null(ctx);
++        return 1;
++%}
++
++getter Element::namespaceURI()
++%{
++        dom_string *value = NULL;
++        dom_node_get_namespace(priv->parent.node, &value);
++        if (value) dukky_push_dom_string(ctx, value);
++        else duk_push_null(ctx);
++        dom_string_unref(value);
++        return 1;
++%}
++
++getter Element::localName()
++%{
++        dom_string *name = NULL, *ns = NULL, *lower = NULL;
++        dom_node_get_local_name(priv->parent.node, &name);
++        if (!name) dom_node_get_node_name(priv->parent.node, &name);
++        if (!name) return 0;
++        dom_node_get_namespace(priv->parent.node, &ns);
++        if (ns && dom_string_isequal(ns, corestring_dom_html_namespace))
++                dom_string_tolower(name, true, &lower);
++        dukky_push_dom_string(ctx, lower ? lower : name);
++        dom_string_unref(ns);
++        dom_string_unref(lower);
++        dom_string_unref(name);
++        return 1;
++%}
++
++getter Element::tagName()
++%{
++        dom_string *name = NULL, *ns = NULL, *upper = NULL;
++        dom_node_get_node_name(priv->parent.node, &name);
++        dom_node_get_namespace(priv->parent.node, &ns);
++        if (name && ns && dom_string_isequal(ns, corestring_dom_html_namespace))
++                dom_string_toupper(name, true, &upper);
++        if (name) dukky_push_dom_string(ctx, upper ? upper : name);
++        dom_string_unref(name);
++        dom_string_unref(ns);
++        dom_string_unref(upper);
++        return 1;
++%}
++

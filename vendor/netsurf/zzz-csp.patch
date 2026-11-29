@@ -1,0 +1,536 @@
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -1891,7 +1891,7 @@
+ 		break;
+ 
+ 	case DOM_HTML_ELEMENT_TYPE_EMBED:
+-		res = box_embed(node, content, box, convert_children);
++		res = content->restrict_objects || box_embed(node, content, box, convert_children);
+ 		break;
+ 
+ 	case DOM_HTML_ELEMENT_TYPE_FRAMESET:
+@@ -1915,7 +1915,7 @@
+ 		break;
+ 
+ 	case DOM_HTML_ELEMENT_TYPE_OBJECT:
+-		res = box_object(node, content, box, convert_children);
++		res = content->restrict_objects || box_object(node, content, box, convert_children);
+ 		break;
+ 
+ 	case DOM_HTML_ELEMENT_TYPE_PRE:
+--- /dev/null
++++ b/content/handlers/html/csp.h
+@@ -0,0 +1,98 @@
++/* Conservative response policy support for classic HTML scripts. Inputs are
++ * bounded HTTP field values. Unknown restrictions leave scripting disabled. */
++#include <string.h>
++#include <strings.h>
++#include "content/llcache.h"
++
++struct csp_word { const char *at; size_t len; };
++
++static struct csp_word csp_next(const char **p, const char *end)
++{
++	while (*p < end && (**p == ' ' || **p == '\t')) (*p)++;
++	const char *start = *p;
++	while (*p < end && **p != ' ' && **p != '\t') (*p)++;
++	return (struct csp_word){ start, (size_t)(*p - start) };
++}
++
++static bool csp_is(struct csp_word w, const char *literal)
++{
++	return w.len == strlen(literal) && strncasecmp(w.at, literal, w.len) == 0;
++}
++
++static bool csp_nonce(struct csp_word w, char *out, size_t capacity)
++{
++	if (w.len <= 8 || strncasecmp(w.at, "'nonce-", 7) || w.at[w.len-1] != '\'')
++		return false;
++	const char *value = w.at + 7;
++	size_t size = w.len - 8, plain = 0;
++	if (size >= capacity) return false;
++	for (; plain < size; plain++) {
++		char c = value[plain];
++		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++		    (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_')
++			continue;
++		break;
++	}
++	if (plain == 0 || size - plain > 2) return false;
++	for (size_t i = plain; i < size; i++) if (value[i] != '=') return false;
++	memcpy(out, value, size);
++	out[size] = 0;
++	return true;
++}
++
++/* Continue examining directives after an unsupported one, so a Trusted
++ * Types restriction remains visible even in a second or combined policy. */
++static void html_read_script_policy(html_content *html)
++{
++	size_t cursor = 0;
++	unsigned directives = 0;
++	bool seen = false, invalid = false, trusted_types = false, eval_allowed = false;
++	const char *value;
++	while ((value = llcache_handle_get_next_header(html->base.llcache,
++			"Content-Security-Policy", &cursor)) != NULL) {
++		if (seen) invalid = true;
++		seen = true;
++		while (*value) {
++			const char *end = value + strcspn(value, ";,");
++			const char *at = value;
++			struct csp_word name = csp_next(&at, end), w = csp_next(&at, end);
++			unsigned bit = 0;
++			if (!name.len) {
++				/* Empty directives are ignored. */
++			} else if (csp_is(name, "script-src")) {
++				bit = 1;
++				while (w.len) {
++					if (csp_is(w, "'unsafe-eval'")) eval_allowed = true;
++					else if (csp_is(w, "'strict-dynamic'") || csp_is(w, "'report-sample'") ||
++						 csp_is(w, "'unsafe-inline'") || csp_is(w, "https:") || csp_is(w, "http:")) {
++						/* Only explicit matching nonces authorize elements here. */
++					} else if (html->script_nonce[0] != 0 ||
++						!csp_nonce(w, html->script_nonce, sizeof(html->script_nonce))) invalid = true;
++					w = csp_next(&at, end);
++				}
++			} else if (csp_is(name, "base-uri")) {
++				bit = 2;
++				html->restrict_base_to_self = true;
++				if (!csp_is(w, "'self'") || csp_next(&at, end).len) invalid = true;
++			} else if (csp_is(name, "object-src")) {
++				bit = 4;
++				html->restrict_objects = true;
++				if (!csp_is(w, "'none'") || csp_next(&at, end).len) invalid = true;
++			} else if (csp_is(name, "report-uri")) {
++				bit = 8; /* Reporting endpoints do not grant execution. */
++			} else {
++				if (csp_is(name, "trusted-types") || csp_is(name, "require-trusted-types-for"))
++					trusted_types = true;
++				invalid = true;
++			}
++			if (directives & bit) invalid = true;
++			directives |= bit;
++			if (*end == ',') invalid = true;
++			value = *end ? end + 1 : end;
++		}
++	}
++	html->header_script_policy = !seen ? HTML_SCRIPT_POLICY_UNRESTRICTED :
++		trusted_types ? HTML_SCRIPT_POLICY_TRUSTED_TYPES :
++		invalid || !(directives & 1) || !html->script_nonce[0] || !eval_allowed ?
++			HTML_SCRIPT_POLICY_UNSUPPORTED : HTML_SCRIPT_POLICY_NONCE;
++}
+--- a/content/handlers/html/dom_event.c
++++ b/content/handlers/html/dom_event.c
+@@ -64,9 +64,13 @@
+ 		nserror error;
+ 
+ 		/* get url from string */
+-		error = nsurl_create(dom_string_data(atr_string), &url);
++		nsurl *document_url = content_get_url(&htmlc->base);
++		error = nsurl_join(document_url, dom_string_data(atr_string), &url);
+ 		dom_string_unref(atr_string);
+-		if (error == NSERROR_OK) {
++		if (error == NSERROR_OK && htmlc->restrict_base_to_self &&
++				!nsurl_compare(document_url, url, NSURL_SCHEME | NSURL_HOST | NSURL_PORT)) {
++			nsurl_unref(url);
++		} else if (error == NSERROR_OK) {
+ 			if (htmlc->base_url != NULL) {
+ 				nsurl_unref(htmlc->base_url);
+ 			}
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -60,6 +60,7 @@
+ 
+ #include "html/html.h"
+ #include "html/private.h"
++#include "html/csp.h"
+ #include "html/dom_event.h"
+ #include "html/css.h"
+ #include "html/object.h"
+@@ -629,6 +630,7 @@
+ 		return error;
+ 	}
+ 
++	html_read_script_policy(html);
+ 	error = html_css_new_stylesheets(html);
+ 	if (error != NSERROR_OK) {
+ 		content_broadcast_error(&html->base, error, NULL);
+@@ -643,11 +645,24 @@
+ 
+ 
+ 
++enum html_script_policy html_get_script_policy(struct hlcache_handle *h)
++{
++	html_content *html = (html_content *)hlcache_handle_get_content(h);
++	if (html->script_policy_seen && html->header_script_policy != HTML_SCRIPT_POLICY_TRUSTED_TYPES)
++		return HTML_SCRIPT_POLICY_UNSUPPORTED;
++	return html->header_script_policy;
++}
++
+ bool html_page_restricts_scripts(struct hlcache_handle *h)
+ {
+-	html_content *html = (html_content *)hlcache_handle_get_content(h);
+-	return html->script_policy_seen ||
+-		llcache_handle_get_header(html->base.llcache, "Content-Security-Policy") != NULL;
++	enum html_script_policy policy = html_get_script_policy(h);
++	return policy == HTML_SCRIPT_POLICY_UNSUPPORTED || policy == HTML_SCRIPT_POLICY_TRUSTED_TYPES;
++}
++
++bool html_allows_inline_handlers(struct content *c)
++{
++	html_content *html = (html_content *)c;
++	return !html->script_policy_seen && html->header_script_policy == HTML_SCRIPT_POLICY_UNRESTRICTED;
+ }
+ 
+ void html_set_scripting(struct hlcache_handle *h, bool enable)
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -220,6 +220,17 @@
+ /** Apply the tab grant before parsing, or revoke it on the active document. */
+ void html_set_scripting(struct hlcache_handle *h, bool enable);
+ 
++enum html_script_policy {
++	HTML_SCRIPT_POLICY_UNRESTRICTED,
++	HTML_SCRIPT_POLICY_NONCE,
++	HTML_SCRIPT_POLICY_UNSUPPORTED,
++	HTML_SCRIPT_POLICY_TRUSTED_TYPES
++};
++enum html_script_policy html_get_script_policy(struct hlcache_handle *h);
++
++/** Whether attribute event handlers and javascript: URLs are permitted. */
++bool html_allows_inline_handlers(struct content *c);
++
+ /** An enforced page policy takes precedence over a tab grant. */
+ bool html_page_restricts_scripts(struct hlcache_handle *h);
+ 
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -1430,6 +1430,7 @@
+ 		break;
+ 
+ 	case ACTION_JS:
++		if (!html_allows_inline_handlers(c)) break;
+ 		path = nsurl_get_component(mas.link.url, NSURL_PATH);
+ 		if (path != NULL) {
+ 			html_exec(c,
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -29,6 +29,7 @@
+ #include "netsurf/types.h"
+ #include "content/content_protected.h"
+ #include "content/handlers/css/utils.h"
++#include "content/handlers/html/html.h"
+ 
+ 
+ struct gui_layout_table;
+@@ -132,6 +133,9 @@
+ 	/** Whether scripts are enabled for this content */
+ 	bool enable_scripting;
+ 	bool script_policy_seen;
++	enum html_script_policy header_script_policy;
++	bool restrict_base_to_self, restrict_objects;
++	char script_nonce[129];
+ 
+ 	/* Title element node */
+ 	dom_node *title;
+--- a/content/handlers/html/script.c
++++ b/content/handlers/html/script.c
+@@ -549,25 +549,6 @@
+ 	if (!c->enable_scripting)
+ 		return DOM_HUBBUB_OK;
+ 
+-	/* ensure javascript context is available */
+-	/* We should only ever be here if scripting was enabled for this
+-	 * content so it's correct to make a javascript context if there
+-	 * isn't one already. */
+-	if (c->jsthread == NULL) {
+-		union content_msg_data msg_data;
+-
+-		msg_data.jsthread = &c->jsthread;
+-		content_broadcast(&c->base, CONTENT_MSG_GETTHREAD, &msg_data);
+-		NSLOG(netsurf, INFO, "javascript context %p ", c->jsthread);
+-		if (c->jsthread == NULL) {
+-			/* no context and it could not be created, abort */
+-			return DOM_HUBBUB_OK;
+-		}
+-	}
+-
+-	NSLOG(netsurf, INFO, "content %p parser %p node %p", c, c->parser,
+-	      node);
+-
+ 	exc = dom_element_get_attribute(node, corestring_dom_type, &mimetype);
+ 	if (exc != DOM_NO_ERR || mimetype == NULL) {
+ 		mimetype = dom_string_ref(corestring_dom_text_javascript);
+@@ -589,6 +570,40 @@
+ 			return DOM_HUBBUB_OK;
+ 		}
+ 	}
++	if (c->header_script_policy == HTML_SCRIPT_POLICY_NONCE) {
++		dom_string *nonce = NULL;
++		size_t len = strlen(c->script_nonce);
++		bool allowed = dom_html_element_get_nonce((dom_html_element *)node, &nonce) == DOM_NO_ERR &&
++			nonce && len == dom_string_byte_length(nonce) &&
++			memcmp(c->script_nonce, dom_string_data(nonce), len) == 0;
++		if (nonce) dom_string_unref(nonce);
++		if (!allowed) {
++			html_script_reject_external(c, node);
++			dom_string_unref(mimetype);
++			return DOM_HUBBUB_OK;
++		}
++	}
++
++	/* ensure javascript context is available */
++	/* We should only ever be here if scripting was enabled for this
++	 * content so it's correct to make a javascript context if there
++	 * isn't one already. */
++	if (c->jsthread == NULL) {
++		union content_msg_data msg_data;
++
++		msg_data.jsthread = &c->jsthread;
++		content_broadcast(&c->base, CONTENT_MSG_GETTHREAD, &msg_data);
++		NSLOG(netsurf, INFO, "javascript context %p ", c->jsthread);
++		if (c->jsthread == NULL) {
++			/* no context and it could not be created, abort */
++			dom_string_unref(mimetype);
++			return DOM_HUBBUB_OK;
++		}
++	}
++
++	NSLOG(netsurf, INFO, "content %p parser %p node %p", c, c->parser,
++	      node);
++
+ 	exc = dom_element_get_attribute(node, corestring_dom_src, &src);
+ 	if (exc != DOM_NO_ERR || src == NULL) {
+ 		err = exec_inline_script(c, node, corestring_dom_text_javascript);
+--- a/content/handlers/javascript/WebIDL/html.idl
++++ b/content/handlers/javascript/WebIDL/html.idl
+@@ -111,6 +111,7 @@
+ };
+ 
+ interface HTMLElement : Element {
++  attribute DOMString nonce;
+   // metadata attributes
+   attribute DOMString title;
+   attribute DOMString lang;
+@@ -184,7 +185,6 @@
+ 
+ interface HTMLStyleElement : HTMLElement {
+   attribute DOMString media;
+-  attribute DOMString nonce;
+   attribute DOMString type;
+   attribute boolean scoped;
+ };
+@@ -1074,7 +1074,6 @@
+   attribute boolean defer;
+   attribute DOMString? crossOrigin;
+   attribute DOMString text;
+-  attribute DOMString nonce;
+ 
+   // also has obsolete members
+ };
+--- a/content/handlers/javascript/duktape/HTMLElement.bnd
++++ b/content/handlers/javascript/duktape/HTMLElement.bnd
+@@ -15,6 +15,9 @@
+ %}
+ 
+ init HTMLElement(struct dom_html_element *html_element::element);
++
++getter HTMLElement::nonce();
++setter HTMLElement::nonce();
+ 
+ getter HTMLElement::dir();
+ setter HTMLElement::dir();
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -33,6 +33,7 @@
+ #include "utils/log.h"
+ #include "utils/corestrings.h"
+ #include "content/content.h"
++#include "content/handlers/html/html.h"
+ 
+ #include "javascript/js.h"
+ #include "javascript/content.h"
+@@ -64,6 +65,7 @@
+ };
+ 
+ struct jsheap {
++	bool inline_handlers_allowed;
+ 	struct registered_listener *listeners;
+ 	jsthread *owner;
+ 	duk_context *ctx; /**< duktape base context */
+@@ -853,6 +855,7 @@
+ 		free(ret);
+ 		return NSERROR_INIT_FAILED;
+ 	}
++	heap->inline_handlers_allowed = html_allows_inline_handlers(doc_priv);
+ 	heap->owner = ret;
+ 	heap->live_threads++;
+ 	*thread = ret;
+@@ -1220,6 +1223,10 @@
+ 		/* ... node handlers undefined */
+ 		duk_pop_2(ctx);
+ 		/* ... node */
++		if (!dukky_heap(ctx)->inline_handlers_allowed) {
++			duk_pop(ctx);
++			return false;
++		}
+ 		dukky_push_handler_code_(ctx, name, et);
+ 		/* ... node handlercode? */
+ 		/* TODO: If this is null, clean up and propagate */
+@@ -1596,6 +1603,7 @@
+ {
+ 	assert(thread);
+ 	assert(node);
++	if (!thread->heap->inline_handlers_allowed) return;
+ 	dom_namednodemap *map;
+ 	dom_exception exc;
+ 	dom_ulong idx;
+--- a/content/llcache.c
++++ b/content/llcache.c
+@@ -496,78 +496,25 @@
+ static nserror llcache_fetch_split_header(const uint8_t *data, size_t len,
+ 		char **name, char **value)
+ {
+-	char *n, *v;
+-	const uint8_t *colon;
+-
+-	/* Strip leading whitespace from name */
+-	while (data[0] == ' ' || data[0] == '\t' ||
+-	       data[0] == '\r' || data[0] == '\n') {
++	const uint8_t *end = data + len;
++	while (data < end && (*data == ' ' || *data == '\t' || *data == '\r' || *data == '\n'))
+ 		data++;
+-	}
+-
+-	/* Find colon */
+-	colon = (const uint8_t *) strchr((const char *) data, ':');
+-	if (colon == NULL) {
+-		/* Failed, assume a key with no value */
+-		colon = data + strlen((const char *)data);
+-
+-		/* Strip trailing whitespace from name */
+-		while ((colon > data) &&
+-		       (colon[-1] == ' ' || colon[-1] == '\t' ||
+-			colon[-1] == '\r' || colon[-1] == '\n')) {
+-			colon--;
+-		}
+-		n = strndup((const char *) data, colon - data);
+-		if (n == NULL)
+-			return NSERROR_NOMEM;
+-
+-		v = strdup("");
+-		if (v == NULL) {
+-			free(n);
+-			return NSERROR_NOMEM;
+-		}
+-	} else {
+-		/* Split header into name & value */
+-
+-		/* Strip trailing whitespace from name */
+-		while (colon > data && (colon[-1] == ' ' ||
+-				colon[-1] == '\t' || colon[-1] == '\r' ||
+-				colon[-1] == '\n'))
+-			colon--;
+-
+-		n = strndup((const char *) data, colon - data);
+-		if (n == NULL)
+-			return NSERROR_NOMEM;
+-
+-		/* Find colon again */
+-		while (*colon != ':') {
+-			colon++;
+-		}
+-
+-		/* Skip over colon and any subsequent whitespace */
+-		do {
+-			colon++;
+-		} while (*colon == ' ' || *colon == '\t' ||
+-				*colon == '\r' || *colon == '\n');
+-
+-		/* Strip trailing whitespace from value */
+-		while (len > 0 && (data[len - 1] == ' ' ||
+-				data[len - 1] == '\t' ||
+-				data[len - 1] == '\r' ||
+-				data[len - 1] == '\n')) {
+-			len--;
+-		}
+-
+-		v = strndup((const char *) colon, len - (colon - data));
+-		if (v == NULL) {
+-			free(n);
+-			return NSERROR_NOMEM;
+-		}
+-	}
+-
+-	*name = n;
+-	*value = v;
+-
++	while (end > data && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n'))
++		end--;
++
++	const uint8_t *colon = memchr(data, ':', end - data);
++	const uint8_t *key_end = colon ? colon : end;
++	const uint8_t *val = colon ? colon + 1 : end;
++	while (key_end > data && (key_end[-1] == ' ' || key_end[-1] == '\t')) key_end--;
++	while (val < end && (*val == ' ' || *val == '\t')) val++;
++
++	*name = strndup((const char *)data, key_end - data);
++	if (*name == NULL) return NSERROR_NOMEM;
++	*value = strndup((const char *)val, end - val);
++	if (*value == NULL) {
++		free(*name);
++		return NSERROR_NOMEM;
++	}
+ 	return NSERROR_OK;
+ }
+ 
+@@ -751,7 +698,7 @@
+ 	 * that we might have computed, and start again.
+ 	 */
+ 	/** \todo Properly parse the response line */
+-	if (strncmp((const char *) data, "HTTP/", SLEN("HTTP/")) == 0) {
++	if (len >= SLEN("HTTP/") && memcmp(data, "HTTP/", SLEN("HTTP/")) == 0) {
+ 		time_t req_time = object->cache.req_time;
+ 
+ 		llcache_invalidate_cache_control_data(object);
+@@ -4211,16 +4158,24 @@
+ const char *llcache_handle_get_header(const llcache_handle *handle,
+ 		const char *key)
+ {
++	size_t cursor = 0;
++	return llcache_handle_get_next_header(handle, key, &cursor);
++}
++
++const char *llcache_handle_get_next_header(const llcache_handle *handle,
++		const char *key, size_t *cursor)
++{
+ 	const llcache_object *object = handle->object;
+ 	size_t i;
+ 
+ 	if (object == NULL)
+ 		return NULL;
+ 
+-	/* About as trivial as possible */
+-	for (i = 0; i < object->num_headers; i++) {
+-		if (strcasecmp(key, object->headers[i].name) == 0)
++	for (i = *cursor; i < object->num_headers; i++) {
++		if (strcasecmp(key, object->headers[i].name) == 0) {
++			*cursor = i + 1;
+ 			return object->headers[i].value;
++		}
+ 	}
+ 
+ 	return NULL;
+--- a/content/llcache.h
++++ b/content/llcache.h
+@@ -281,6 +281,10 @@
+ const char *llcache_handle_get_header(const llcache_handle *handle,
+ 		const char *key);
+ 
++/** Return the next matching header. Initialize the caller-owned cursor to zero. */
++const char *llcache_handle_get_next_header(const llcache_handle *handle,
++		const char *key, size_t *cursor);
++
+ /**
+  * Determine if the same underlying object is referenced by the given handles
+  *

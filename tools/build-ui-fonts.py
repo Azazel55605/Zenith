@@ -15,6 +15,10 @@ CHARS = list(range(32, 127)) + list(EXTRA)
 # Keep the small default atlas for the other packages and its original indices for zui.
 BROWSER_MARKS = (0x2013, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2190, 0x2191, 0x2193)
 
+# These punctuation marks have no cmap entry in the installed font subsets.
+# Preserve the original characters for line breaking, copying and hit testing.
+BROWSER_FALLBACK = {0x2010: '-', 0x2011: '-', 0x2039: '<', 0x203a: '>'}
+
 def build(output, mono=False, browser=False):
     try:
         from PIL import Image, ImageDraw, ImageFont
@@ -26,6 +30,8 @@ def build(output, mono=False, browser=False):
         chars.extend(c for c in (*range(0xa1, 0x100), *BROWSER_MARKS) if c not in CHARS)
         indices = {c: index for index, c in enumerate(chars)}
         indices[0xa0] = indices[ord(' ')]
+        for codepoint, substitute in BROWSER_FALLBACK.items():
+            indices.setdefault(codepoint, indices[ord(substitute)])
         lines.extend([
             'unsigned zenith_page_glyph(unsigned codepoint) {',
             '  if (codepoint >= 32 && codepoint <= 126) return codepoint - 32;',

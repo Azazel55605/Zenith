@@ -61,8 +61,12 @@ must lie in file-backed executable bytes. Dynamic/interpreter/TLS segments and
 executable stacks are refused. PT_NOTE must contain one ZENITH NUL-terminated
 name, type 1, four-byte little-endian ABI version 1. This is not the Linux ABI.
 
-A private four-level page table maps new user frames, a 64 KiB non-executable user
-stack ending at 0x7fff0000, and supervisor-only upper-half kernel/HHDM mappings.
+A private four-level page table maps new user frames, the user stack and
+supervisor-only upper-half kernel/HHDM mappings. The stack is non-executable
+and ends at 0x7fff0000. By default it occupies 64 KiB. A signed native
+large-image package can request up to 512 KiB with the memory size of one
+non-executable `PT_GNU_STACK` header. The kernel rounds up to whole pages and
+keeps the page below the stack unmapped.
 No lower-half kernel mapping is inherited. At entry RSP addresses argc, argv,
 argv terminator, exported envp and an empty auxiliary vector. Up to 32 arguments
 including argv[0], each at most 1024 UTF-8 bytes and 8192 bytes in total, are allowed.
@@ -91,6 +95,25 @@ clean initial environment; OSXSAVE/AVX are disabled during execution until exten
 register-state isolation is implemented.
 
 ## Privilege, lifecycle and limits
+
+Signed graphical programs declaring `zenith-native-renderer-abi 1.0` can launch
+two private instances of their own signed executable with `--renderer` after
+activating interactive mode. The child gets its own PID and address space,
+read-only signed resources under `/usr/share/zenith/<program>/`, and bounded
+HTTP/verified HTTPS connections while the original window is live. The parent
+can grant a snapshot of one explicitly selected local document. Replacing or
+revoking a grant also revokes reads through descriptors opened against it.
+
+Calls 673–678 spawn a renderer, send and receive whole messages, cancel/reap a
+child, inspect its exit status and replace its document grant. Each direction
+queues four messages of at most 256 KiB. A saturated queue returns `-11`; a
+short receive buffer returns `-90` and preserves the message. An exited child
+can be drained before its handle is closed. Closing the owner window or exiting
+the coordinator cancels the children. Call 679 lets an authorized large-image renderer or its coordinator commit
+up to 256 MiB of private, non-executable heap incrementally. Growth preserves
+a reserve of 8,192 free physical pages. Signed renderer
+clients can read UTC milliseconds using clock call 628 with argument one. See the
+[C ABI header](../userland/include/zenith_renderer.h).
 
 The x64 assembly bridge restores segment selectors/bases and the caller's x87/SSE
 floating-point environment, preserves original kernel selectors in a kernel-owned GDT,

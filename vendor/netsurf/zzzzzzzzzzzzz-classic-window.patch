@@ -1,0 +1,184 @@
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -626,7 +626,9 @@
+ 		return error;
+ 	}
+ 
+-	html->navigation_start_ms = html->base.time;
++	struct llcache_navigation_timing timing;
++	llcache_handle_get_timing(llcache, &timing);
++	html->navigation_start_ms = timing.start ? timing.start : html->base.time;
+ 	error = html_create_html_data(html, params);
+ 	if (error != NSERROR_OK) {
+ 		content_broadcast_error(&html->base, error, NULL);
+--- a/content/handlers/javascript/duktape/Window.bnd
++++ b/content/handlers/javascript/duktape/Window.bnd
+@@ -65,6 +65,26 @@
+ 	return err == DOM_NO_ERR ? 1 : DUK_RET_ERROR;
+ }
+ 
++static duk_ret_t navigation_timing_value(duk_context *ctx)
++{
++	window_private_t *w = page_fetch_window(ctx);
++	if (!w || w->closed_down) return DUK_RET_TYPE_ERROR;
++	struct llcache_navigation_timing t;
++	llcache_handle_get_timing(w->htmlc->base.llcache, &t);
++	duk_push_this(ctx);
++	if (!duk_get_prop_string(ctx, -1, MAGIC(EpochOrigin))) return DUK_RET_TYPE_ERROR;
++	double epoch = duk_get_number(ctx, -1);
++	uint64_t mark = 0;
++	switch (duk_get_current_magic(ctx)) {
++	case 0: mark = t.start; break;
++	case 1: mark = t.request; break;
++	case 2: mark = t.response; break;
++	case 3: mark = t.finish; break;
++	}
++	duk_push_number(ctx, mark && mark >= t.start ? epoch + (double)(mark - t.start) : 0);
++	return 1;
++}
++
+ static void window_install_globals(duk_context *ctx, html_content *html)
+ {
+ 	uint64_t current;
+@@ -76,8 +96,20 @@
+ 	duk_push_c_function(ctx, window_performance_now, 0);
+ 	duk_put_prop_string(ctx, -2, "now");
+ 	duk_push_string(ctx, "timeOrigin");
+-	duk_push_number(ctx, duk_get_now(ctx) - elapsed);
++	double epoch = duk_get_now(ctx) - elapsed;
++	duk_push_number(ctx, epoch);
+ 	duk_def_prop(ctx, -3, DUK_DEFPROP_HAVE_VALUE | DUK_DEFPROP_SET_ENUMERABLE);
++	duk_push_object(ctx);
++	duk_push_number(ctx, epoch);
++	duk_put_prop_string(ctx, -2, MAGIC(EpochOrigin));
++	static const char *const fields[] = {"navigationStart", "requestStart", "responseStart", "responseEnd", "fetchStart"};
++	for (unsigned i = 0; i < sizeof(fields)/sizeof(*fields); i++) {
++		duk_push_string(ctx, fields[i]);
++		duk_push_c_function(ctx, navigation_timing_value, 0);
++		duk_set_magic(ctx, -1, i == 4 ? 0 : (int)i);
++		duk_def_prop(ctx, -3, DUK_DEFPROP_HAVE_GETTER | DUK_DEFPROP_SET_ENUMERABLE);
++	}
++	duk_put_prop_string(ctx, -2, "timing");
+ 	duk_put_prop_string(ctx, 0, "performance");
+ 
+ 	duk_push_c_function(ctx, window_image_constructor, DUK_VARARGS);
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -1364,7 +1364,7 @@
+ 		duk_push_string(CTX, "?unknown source?");
+ 	}
+ 	if (duk_pcompile_lstring_filename(CTX,
+-					  DUK_COMPILE_EVAL,
++					  0 /* Script, with global declaration bindings */,
+ 					  (const char *)txt,
+ 					  txtlen) != 0) {
+ 		thread->compile_errors++;
+@@ -1372,7 +1372,10 @@
+ 		goto handle_error;
+ 	}
+ 
+-	if (duk_pcall(CTX, 0/*nargs*/) == DUK_EXEC_ERROR) {
++	/* The Script goal evaluates with a Window global this, including when
++	 * the script's own directive prologue requests strict mode. */
++	duk_push_global_object(CTX);
++	if (duk_pcall_method(CTX, 0) == DUK_EXEC_ERROR) {
+ 		thread->runtime_errors++;
+ 		NSLOG(dukky, DEBUG, "Failed to execute JavaScript");
+ 		goto handle_error;
+--- a/content/llcache.c
++++ b/content/llcache.c
+@@ -74,6 +74,7 @@
+  * Handle to low-level cache object.
+  */
+ struct llcache_handle {
++	uint64_t start_ms;        /**< Navigation or resource retrieval start */
+ 	llcache_object *object;		/**< Pointer to associated object */
+ 
+ 	llcache_handle_callback cb;	/**< Client callback */
+@@ -167,6 +168,7 @@
+  * \todo Consider whether a list is a sane container.
+  */
+ struct llcache_object {
++	uint64_t request_ms, first_response_ms, finish_ms;
+ 	llcache_object *prev;	     /**< Previous in list */
+ 	llcache_object *next;	     /**< Next in list */
+ 
+@@ -709,6 +711,7 @@
+ 		llcache_destroy_headers(object);
+ 	}
+ 
++	if (!object->first_response_ms) nsu_getmonotonic_ms(&object->first_response_ms);
+ 	/* Set fetch response time if not already set */
+ 	if (object->cache.res_time == 0) {
+ 		object->cache.res_time = time(NULL);
+@@ -919,6 +922,9 @@
+ 	llcache_invalidate_cache_control_data(object);
+ 	object->cache.req_time = time(NULL);
+ 	object->cache.fin_time = object->cache.req_time;
++
++	nsu_getmonotonic_ms(&object->request_ms);
++	object->first_response_ms = object->finish_ms = 0;
+ 
+ 	/* Reset fetch state */
+ 	object->fetch.state = LLCACHE_FETCH_INIT;
+@@ -3076,6 +3082,7 @@
+ 
+ 		llcache_object_cache_update(object);
+ 
++		nsu_getmonotonic_ms(&object->finish_ms);
+ 		/* record when the fetch finished */
+ 		object->cache.fin_time = time(NULL);
+ 
+@@ -3977,6 +3984,8 @@
+ 		return error;
+ 	}
+ 
++	nsu_getmonotonic_ms(&user->handle->start_ms);
++
+ 	/* Retrieve a suitable object from the cache,
+ 	 * creating a new one if needed. */
+ 	error = llcache_object_retrieve(hsts_url, flags, referer, post, 0,
+@@ -4046,6 +4055,7 @@
+ 	if (error == NSERROR_OK) {
+ 		llcache_object_add_user(handle->object, newuser);
+ 		newuser->handle->state = handle->state;
++		newuser->handle->start_ms = handle->start_ms;
+ 		*result = newuser->handle;
+ 	}
+ 
+@@ -4150,6 +4160,20 @@
+ }
+ 
+ /* See llcache.h for documentation */
++void llcache_handle_get_timing(const llcache_handle *handle, struct llcache_navigation_timing *timing)
++{
++	const llcache_object *obj = handle->object;
++	uint64_t start = handle->start_ms;
++	*timing = (struct llcache_navigation_timing){ .start = start };
++	if (!obj) return;
++	/* A new navigation may reuse data that predates its request. */
++	timing->request = max(start, obj->request_ms);
++	if (obj->first_response_ms || obj->fetch.state >= LLCACHE_FETCH_DATA)
++		timing->response = max(start, obj->first_response_ms);
++	if (obj->finish_ms || obj->fetch.state == LLCACHE_FETCH_COMPLETE)
++		timing->finish = max(start, obj->finish_ms);
++}
++
+ nsurl *llcache_handle_get_url(const llcache_handle *handle)
+ {
+ 	return handle->object != NULL ? handle->object->url : NULL;
+--- a/content/llcache.h
++++ b/content/llcache.h
+@@ -255,6 +255,12 @@
+  * \param handle  Handle to retrieve URL from
+  * \return Post-redirect URL of cache object
+  */
++struct llcache_navigation_timing {
++	uint64_t start, request, response, finish;
++};
++/** Monotonic milestones for this retrieval. Pending phases have value zero. */
++void llcache_handle_get_timing(const llcache_handle *handle, struct llcache_navigation_timing *timing);
++
+ nsurl *llcache_handle_get_url(const llcache_handle *handle);
+ 
+ /**

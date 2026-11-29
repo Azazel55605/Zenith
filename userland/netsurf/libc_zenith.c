@@ -11,23 +11,32 @@
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
-#include "zenith_network.h"
+#include "zenith_renderer.h"
 
-enum { page_size = 4096, page_count = 6144 };
-_Alignas(page_size) static unsigned char arena[page_size * page_count];
+/* Each process commits its own heap pages on demand, including under musl
+ * startup before NetSurf creates a window. Freed pages are reused locally. */
+enum { page_size = 4096, arena_bytes = Z_RENDERER_HEAP_MAX, page_count = arena_bytes / page_size };
+static unsigned char *arena;
+static size_t committed_pages;
 static unsigned char occupied[page_count];
 /* Zenith allows sixteen open files. Its descriptor numbers increase with each open. */
 static struct { int fd; struct stat info; } files[16];
 
 static long anonymous_pages(size_t bytes)
 {
-    if (bytes == 0 || bytes > sizeof(arena)) return -ENOMEM;
+    if (bytes == 0 || bytes > arena_bytes) return -ENOMEM;
     size_t count = (bytes + page_size - 1) / page_size;
     size_t run = 0;
     for (size_t i = 0; i < page_count; ++i) {
         run = occupied[i] ? 0 : run + 1;
         if (run == count) {
             size_t first = i + 1 - run;
+            if (i + 1 > committed_pages) {
+                long result = zenith_renderer_heap((i + 1) * page_size);
+                if (result < 0) return result;
+                arena = (unsigned char *)result;
+                committed_pages = i + 1;
+            }
             memset(occupied + first, 1, count);
             unsigned char *address = arena + first * page_size;
             memset(address, 0, count * page_size);
@@ -40,7 +49,7 @@ static long anonymous_pages(size_t bytes)
 static long release_pages(uintptr_t address, size_t length, int discard)
 {
     uintptr_t offset = address - (uintptr_t)arena;
-    if (offset >= sizeof(arena) || offset % page_size || !length || length > sizeof(arena) - offset)
+    if (offset >= arena_bytes || offset % page_size || !length || length > arena_bytes - offset)
         return -EINVAL;
     size_t first = offset / page_size, count = (length + page_size - 1) / page_size;
     if (memchr(occupied + first, 0, count)) return -EINVAL;
@@ -109,10 +118,9 @@ static long clock_value(long clock, struct timespec *value)
     if (clock == CLOCK_REALTIME) {
         static long epoch, sampled;
         if (!epoch || ms - sampled >= 60000) {
-            struct zenith_network_status status;
-            long n = zenith_network(Z_NET_STATUS, 0, &status, sizeof(status), 0, 0);
-            if (n != sizeof(status) || status.utc_now <= 0) return -EIO;
-            epoch = status.utc_now * 1000 - ms;
+            long utc = zenith_renderer_utc_milliseconds();
+            if (utc < 0) return utc;
+            epoch = utc - ms;
             sampled = ms;
         }
         ms += epoch;

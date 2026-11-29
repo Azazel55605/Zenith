@@ -173,3 +173,33 @@ uint8_t css_computed_row_gap(const css_computed_style *style, css_fixed *length,
 {
 	return get_row_gap(style, length, unit);
 }
+
+GRID_PROPERTY(container_type)
+GRID_PROPERTY(container_name)
+
+bool css_size_container(const css_computed_style *style, lwc_string *name, unsigned *axes, bool *vertical)
+{
+	lwc_string *type = NULL, *names = NULL;
+	get_container_type(style, &type);
+	if (!type) return false;
+	unsigned supported = (unsigned char)lwc_string_data(type)[0];
+	unsigned writing = css_computed_writing_mode(style);
+	*vertical = writing == CSS_WRITING_MODE_VERTICAL_LR || writing == CSS_WRITING_MODE_VERTICAL_RL;
+	if (supported == 1 && *vertical) supported = 2;
+	unsigned required = *axes & 3;
+	if (*axes & 4) required |= *vertical ? 2 : 1;
+	if (*axes & 8) required |= *vertical ? 1 : 2;
+	if ((supported & required) != required) return false;
+	*axes = required;
+	if (!name) return true;
+	get_container_name(style, &names);
+	if (!names) return false;
+	const char *list = lwc_string_data(names), *end = list + lwc_string_length(names);
+	while (list < end) {
+		size_t n = strlen(list);
+		if (n == lwc_string_length(name) && !memcmp(list, lwc_string_data(name), n))
+			return true;
+		list += n + 1;
+	}
+	return false;
+}

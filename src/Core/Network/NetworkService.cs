@@ -27,6 +27,42 @@ internal static class NetworkService
 {
     private static readonly object s_gate = new();
     private static bool s_busy;
+    private static int s_webClients;
+    private const int MaximumWebClients = 4;
+    // Cosmos socket and DNS tables are shared. A browser releases this gate
+    // between socket calls, including while a peer has no bytes available.
+    private static readonly object s_clientIo = new();
+    private static T SocketIo<T>(Func<T> operation)
+    {
+        Monitor.Enter(s_clientIo);
+        try { T result = operation(); Monitor.Exit(s_clientIo); return result; }
+        catch { Monitor.Exit(s_clientIo); throw; }
+    }
+    internal static int TryReceiveClient(Socket socket, byte[] buffer)
+    {
+        Monitor.Enter(s_clientIo);
+        try
+        {
+            int available = socket.Available;
+            int count = available > 0 ? socket.Receive(buffer, 0, Math.Min(available, buffer.Length), SocketFlags.None)
+                : socket.Connected ? -1 : 0;
+            Monitor.Exit(s_clientIo);
+            return count;
+        }
+        catch { Monitor.Exit(s_clientIo); throw; }
+    }
+    internal static int SendClient(Socket socket, byte[] buffer, int length)
+    {
+        Monitor.Enter(s_clientIo);
+        try
+        {
+            int count = socket.Send(buffer, 0, length, SocketFlags.None);
+            Monitor.Exit(s_clientIo);
+            return count;
+        }
+        catch { Monitor.Exit(s_clientIo); throw; }
+    }
+
     private static bool s_invalidConfiguration;
     private static long s_renewAt, s_expiresAt;
     private static string s_state = "not initialized", s_time = "not synchronized (unauthenticated NTP)";
@@ -35,7 +71,7 @@ internal static class NetworkService
     // For NetworkCenter (Beacon, call 667).
     public static bool Online => s_state == "online";
     public static bool Disconnected { get; private set; }
-    public static bool Busy { get { lock (s_gate) { return s_busy; } } }
+    public static bool Busy { get { lock (s_gate) { return s_busy || s_webClients != 0; } } }
     public static bool LeaseValid => s_expiresAt != 0 && !Expired;
     public static bool ResolverOverride { get; private set; }
     public static string[] Resolvers => s_dns;
@@ -61,7 +97,7 @@ internal static class NetworkService
     }
     private static void StartBackground()
     {
-        lock (s_gate) { if (s_busy) { return; } s_busy = true; }
+        lock (s_gate) { if (s_busy || s_webClients != 0) { return; } s_busy = true; }
         new Thread(() =>
         {
             using var credentials = CredentialContext.Enter(Credentials.Root);
@@ -107,14 +143,21 @@ internal static class NetworkService
     }
     private sealed class Operation : IDisposable
     {
-        public void Dispose() { lock (s_gate) { s_busy = false; } }
+        private readonly bool _web;
+        public Operation(bool web) => _web = web;
+        public void Dispose() { lock (s_gate) { if (_web) { s_webClients--; } else { s_busy = false; } } }
     }
-    private static Operation Enter()
+    private static Operation Enter(bool parallelWeb = false)
     {
         bool busy;
-        lock (s_gate) { busy = s_busy; if (!busy) { s_busy = true; } }
+        lock (s_gate)
+        {
+            busy = s_busy || (parallelWeb ? s_webClients >= MaximumWebClients : s_webClients != 0);
+            if (!busy) { if (parallelWeb) { s_webClients++; } else { s_busy = true; } }
+        }
+        if (busy && parallelWeb) { throw new Zenith.Core.Processes.WebConnectionBusyException(); }
         if (busy) { throw new IOException("network busy; retry after the current operation finishes"); }
-        return new Operation();
+        return new Operation(parallelWeb);
     }
     // Cosmos 3.0.89 skips unwind-finally handlers. Catch in the owning frame before
     // rethrowing so failed/cancelled operations release registrations and handles too.
@@ -148,7 +191,7 @@ internal static class NetworkService
     public static string Status()
     {
         var b = new StringBuilder(); b.Append("hostname=" + Hostname + " mode=" + Configuration.Mode + " state=" + s_state + "\n");
-        lock (s_gate) { b.Append("operation=" + (s_busy ? "busy" : "idle") + "\n"); }
+        lock (s_gate) { b.Append("operation=" + (s_busy || s_webClients != 0 ? "busy" : "idle") + "\n"); }
         for (int i = 0; i < NetworkManager.DeviceCount; i++)
         {
             var a = NetworkManager.GetAdapter(i); var ip = a.IPConfig;
@@ -307,15 +350,24 @@ internal static class NetworkService
         throw new IOException("UDP request timed out (server, route or firewall)");
         } catch { client.Dispose(); throw; }
     }
-    private static string ResolveCore(string host, Action cancel, string? server = null, int port = 53)
+    private static string? LocalAddress(string host, bool useHosts)
     {
-        cancel(); try { return NetworkText.Format(NetworkText.Ip(host)); } catch (Exception e) { if (e is not IOException) { throw; } }
+        try { return NetworkText.Format(NetworkText.Ip(host)); } catch (Exception e) { if (e is not IOException) { throw; } }
+        return useHosts ? NetworkText.LookupHosts(BoundedFile.ReadText("/etc/hosts", 16384) ?? "", NetworkText.Host(host)) : null;
+    }
+    // Snapshot just the selected hosts entry and optional trust material before
+    // releasing the native file service for the duration of DNS/TCP/TLS.
+    internal sealed record WebClientFiles(string? LocalAddress, string? Trust)
+    {
+        public static WebClientFiles Read(string host, bool secure) =>
+            new(NetworkService.LocalAddress(host, true), secure ? BoundedFile.ReadText(TlsConnection.TrustPath, 4096) : null);
+    }
+    private static string ResolveCore(string host, Action cancel, string? server = null, int port = 53, WebClientFiles? files = null)
+    {
+        cancel();
+        string? local = files is null ? LocalAddress(host, server is null) : files.LocalAddress;
+        if (local is not null) { return local; }
         host = NetworkText.Host(host);
-        if (server is null)
-        {
-            string? local = NetworkText.LookupHosts(BoundedFile.ReadText("/etc/hosts", 16384) ?? "", host);
-            if (local is not null) { return local; }
-        }
         Ready(); string[] servers = server is null ? s_dns : new[] { server };
         if (servers.Length == 0) { throw new IOException("no DNS servers; configure resolv.conf or DHCP"); }
         ushort id = NetworkWire.U16(Random(2), 0); byte[] query = DnsWire.Query(host, id); string answer = "";
@@ -364,9 +416,9 @@ internal static class NetworkService
         cancel(); SystemClock.Synchronize(time); SystemClock.Source = "NTP " + host + " (unauthenticated)"; s_time = "synchronized via " + host + " (unauthenticated; RTT=" + timer.ElapsedMilliseconds + "ms)";
         Log.Write("network", s_time);
     }
-    private static Socket ConnectCore(string host, int port, Action cancel)
+    private static Socket ConnectCore(string host, int port, Action cancel, WebClientFiles? files = null)
     {
-        string ip = ResolveCore(host, cancel); Ready(); cancel();
+        string ip = ResolveCore(host, cancel, files: files); Ready(); cancel();
         if (!TcpPortAllocation.Initialized)
         { TcpPortAllocation.Initialize(NetworkWire.U32(Random(4), 0)); }
         return TcpConnector.Connect(
@@ -375,21 +427,22 @@ internal static class NetworkService
             Close, cancel, () => Thread.Sleep(250),
             text => Log.Write("network", text), host + ":" + port + " (" + ip + ")");
     }
-    // A native transport owns the existing global network operation until close.
-    // DNS/TLS and the framework tables stay serialized with trusted clients.
-    internal static Zenith.Core.Processes.IProcessConnection OpenClient(string host, int port, bool secure, Action cancel, bool webTrust = false)
+    // A legacy operation owns the uplink exclusively. Browser transports share four
+    // slots with each other while configuration and trusted operations remain exclusive.
+    internal static Zenith.Core.Processes.IProcessConnection OpenClient(string host, int port, bool secure, Action cancel, bool webTrust = false, WebClientFiles? files = null)
     {
-        var operation = Enter(); Socket? socket = null; TlsConnection? tls = null;
+        bool parallelWeb = files is not null;
+        var operation = Enter(parallelWeb); Socket? socket = null; TlsConnection? tls = null;
         try
         {
-            socket = ConnectCore(host, port, cancel);
+            socket = SocketIo(() => ConnectCore(host, port, cancel, files));
             if (secure)
             {
-                tls = new TlsConnection(socket, host, cancel, Ready, webTrust);
+                tls = new TlsConnection(socket, host, cancel, Ready, webTrust, files);
             }
-            return new ClientConnection(socket, tls, operation, cancel);
+            return new ClientConnection(socket, tls, operation, cancel, parallelWeb);
         }
-        catch { tls?.Dispose(); Close(socket); operation.Dispose(); throw; }
+        catch { tls?.Dispose(); SocketIo(() => { Close(socket); return 0; }); operation.Dispose(); throw; }
     }
     private sealed class ClientConnection : Zenith.Core.Processes.IProcessConnection
     {
@@ -399,8 +452,10 @@ internal static class NetworkService
         private readonly Action _cancel;
         private readonly Stopwatch _timer = Stopwatch.StartNew();
         private bool _closed;
-        public ClientConnection(Socket socket, TlsConnection? tls, Operation operation, Action cancel)
-        { _socket = socket; _tls = tls; _operation = operation; _cancel = cancel; }
+        private readonly bool _parallelWeb;
+        private long _waitingSince = -1;
+        public ClientConnection(Socket socket, TlsConnection? tls, Operation operation, Action cancel, bool parallelWeb)
+        { _parallelWeb = parallelWeb; _socket = socket; _tls = tls; _operation = operation; _cancel = cancel; }
         private void Check()
         {
             _cancel(); Ready();
@@ -410,24 +465,32 @@ internal static class NetworkService
         public int Read(byte[] buffer)
         {
             Check(); if (buffer.Length == 0) { return 0; }
+            if (_parallelWeb)
+            {
+                int count = _tls == null ? TryReceiveClient(_socket, buffer) : _tls.TryRead(buffer);
+                if (count >= 0) { _waitingSince = -1; return count; }
+                long now = _timer.ElapsedMilliseconds;
+                if (_waitingSince < 0) { _waitingSince = now; }
+                if (now - _waitingSince >= 30000) { throw new IOException("browser transport read timed out after 30s"); }
+                return -11;
+            }
             if (_tls is not null) { return _tls.Read(buffer, 30000); }
             var idle = Stopwatch.StartNew();
             while (true)
             {
-                Check(); int available = _socket.Available;
-                if (available > 0) { return _socket.Receive(buffer, 0, Math.Min(buffer.Length, available), SocketFlags.None); }
-                if (!_socket.Connected) { return 0; }
+                Check(); int count = TryReceiveClient(_socket, buffer);
+                if (count >= 0) { return count; }
                 if (idle.ElapsedMilliseconds > 30000) { throw new IOException("native TCP read timed out after 30s"); }
                 WaitForData(10);
             }
         }
         public int Write(byte[] buffer)
-        { Check(); if (_tls is not null) { _tls.Write(buffer); return buffer.Length; } return _socket.Send(buffer, 0, buffer.Length, SocketFlags.None); }
+        { Check(); if (_tls is not null) { _tls.Write(buffer); return buffer.Length; } return SendClient(_socket, buffer, buffer.Length); }
         public void Dispose()
         {
             if (_closed) { return; } _closed = true;
             try { _tls?.Dispose(); } catch { }
-            Close(_socket); _operation.Dispose();
+            SocketIo(() => { Close(_socket); return 0; }); _operation.Dispose();
         }
     }
     public static void Probe(string host, int port, Action cancel)

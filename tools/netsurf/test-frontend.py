@@ -32,6 +32,7 @@ def main():
     parser.add_argument("--sdk", type=Path, default=ROOT / "obj/netsurf-sdk")
     parser.add_argument("--mdn-responsive-page", type=Path, help="also test a local copy of MDN’s learn/media-queries/grid.html")
     parser.add_argument("--simplecss-stylesheet", type=Path, help="also test a local copy of the published Simple.css stylesheet")
+    parser.add_argument("--wpt-url", type=Path, help="also run the append/get/getall/set URLSearchParams tests from the WPT url directory")
     args = parser.parse_args()
     core, sdk = args.core.resolve(), args.sdk.resolve()
     upstream = core / "netsurf-all-3.11/netsurf"
@@ -55,6 +56,17 @@ def main():
             ROOT / "userland/netsurf/plot.c", ROOT / "userland/netsurf/source-view.c",
             ROOT / "userland/netsurf/font.c", ROOT / "userland/ui/ui.c", ROOT / "userland/ui/text.c",
             atlas]
+        for name in ("regexp-budget", "gc-roots"):
+            executable = tmp / name
+            subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-no-pie",
+                            "-I", upstream, "-I", upstream / "include", "-I", upstream / "content/handlers/javascript/duktape",
+                            ROOT / "tools/fixtures/netsurf" / (name + ".c"), core / "libnetsurf.a", "-lm", "-o", executable], check=True)
+            subprocess.run([executable], check=True)
+        mutation_clock = tmp / "mutation-clock-test"
+        subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-no-pie",
+                        "-I", core / "include", ROOT / "tools/fixtures/netsurf/mutation-clock.c",
+                        core / "libnetsurf.a", "-Wl,--gc-sections,--wrap=time", "-lm", "-o", mutation_clock], check=True)
+        subprocess.run([mutation_clock], check=True)
         binary = tmp / "frontend-test"
         subprocess.run([*compiler, ROOT / "tools/fixtures/netsurf/frontend.c",
                         *(tmp / obj for obj in decoder), "-lm", "-o", binary], check=True)
@@ -69,9 +81,24 @@ def main():
                         ROOT / "userland/netsurf/fetch.c", ROOT / "userland/netsurf/start-page.c", core / "libnetsurf.a",
                         "-lm", "-o", navigation], check=True)
         jpeg_cases(tmp / "jpeg-cases")
+        wpt_page = ""
+        if args.wpt_url:
+            # Keep the published tests intact. The synchronous assertions below
+            # are all that these four WPT files use from testharness.js.
+            sources = [(args.wpt_url / f"urlsearchparams-{name}.any.js").read_text()
+                       for name in ("append", "get", "getall", "set")]
+            wpt_page = tmp / "url-wpt.html"
+            wpt_page.write_text("""<!doctype html><title>URL web platform tests</title><p id=result>Waiting</p>
+<script>var count=0;
+function assert_equals(a,b){if(a!==b)throw Error('Expected '+b+'; got '+a);}
+function assert_true(a){assert_equals(a,true);}
+function assert_array_equals(a,b){assert_equals(a.length,b.length);for(var i=0;i<b.length;i++)assert_equals(a[i],b[i]);}
+function test(f,name){try{f();count++;}catch(e){throw Error(name+' '+e);}}
+""" + "\n".join(sources) +
+                                "\ndocument.getElementById('result').textContent='Passed '+count+' URL cases';</script>")
         subprocess.run([navigation, core / "resources", core / "resources/Messages", tmp / "jpeg-cases",
                         args.mdn_responsive_page.resolve() if args.mdn_responsive_page else "",
-                        args.simplecss_stylesheet.resolve() if args.simplecss_stylesheet else ""], check=True)
+                        args.simplecss_stylesheet.resolve() if args.simplecss_stylesheet else "", wpt_page], check=True)
 
 
 if __name__ == "__main__":

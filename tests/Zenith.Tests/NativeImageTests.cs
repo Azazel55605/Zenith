@@ -65,6 +65,24 @@ public class NativeImageTests
         var bytes=Image();U16(bytes,56,3);U32(bytes,176,1);U32(bytes,180,6);U64(bytes,184,4096);U64(bytes,192,0x400000);U64(bytes,208,1);U64(bytes,216,4096);U64(bytes,224,4096);
         Assert.Throws<IOException>(()=>ElfImage.Read(bytes));
     }
+    [Fact] public void LargeImagesCanRequestABoundedNonExecutableStack()
+    {
+        var bytes = Image();
+        Assert.Equal(ProcessArguments.StackBytes, ElfImage.Read(bytes).StackBytes);
+        U16(bytes, 56, 3);
+        U32(bytes, 176, 0x6474e551);
+        U32(bytes, 180, 6);
+        U64(bytes, 216, 131073);
+        Assert.Equal(135168, ElfImage.Read(bytes, allowLarge: true).StackBytes);
+        Assert.Throws<IOException>(() => ElfImage.Read(bytes));
+        U64(bytes, 216, ElfImage.MaximumStackBytes);
+        Assert.Equal(ElfImage.MaximumStackBytes, ElfImage.Read(bytes, allowLarge: true).StackBytes);
+        U64(bytes, 216, ElfImage.MaximumStackBytes + 1);
+        Assert.Throws<IOException>(() => ElfImage.Read(bytes, allowLarge: true));
+        U32(bytes, 180, 7);
+        U64(bytes, 216, 0);
+        Assert.Throws<IOException>(() => ElfImage.Read(bytes, allowLarge: true));
+    }
     [Fact] public void ArgumentStackHasAlignedPointersAndUtf8WithoutKernelPointers()
     {
         var stack=ProcessArguments.Create(new[]{"sunbeam","echo","Grüße"});int cursor=(int)(stack.StackPointer-(ProcessArguments.Top-ProcessArguments.StackBytes));

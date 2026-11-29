@@ -1,0 +1,189 @@
+--- a/content/handlers/css/select.h
++++ b/content/handlers/css/select.h
+@@ -45,4 +45,8 @@
+ 		const char *charset, const char *url, bool allow_quirks);
+ 
++/* Matches descendants in document order; first returns a referenced node. */
++css_error nscss_dom_query(dom_node *root, const uint8_t *selector, size_t len,
++        dom_node **first, dom_nodelist **all);
++
+ void nscss_invalidate_style(dom_node *node);
+ css_select_results *nscss_get_style(nscss_select_ctx *ctx, dom_node *n,
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -192,4 +192,94 @@
+ }
+ 
++#include <dom/walk.h>
++
++struct dom_query {
++    nscss_select_ctx selection;
++    css_stylesheet *sheet;
++    css_select_handler handlers;
++    dom_node *scope;
++    dom_node **first;
++    dom_node **nodes;
++    size_t count, capacity, budget;
++    css_error error;
++};
++
++/* Selector queries must not expose browsing history. */
++static css_error query_visited(void *pw, void *node, bool *match)
++{
++    (void)pw; (void)node;
++    *match = false;
++    return CSS_OK;
++}
++
++static enum dom_walk_cmd dom_query_node(enum dom_walk_stage stage, dom_node_type type,
++        dom_node *node, void *pw)
++{
++    struct dom_query *query = pw;
++    (void)stage;
++    if (!query->budget) { query->error = CSS_NOMEM; return DOM_WALK_CMD_ABORT; }
++    --query->budget; /* Include text, comments, and candidates which never match. */
++    if (type != DOM_ELEMENT_NODE) return DOM_WALK_CMD_CONTINUE;
++    bool matched;
++    query->error = css_selector_query_match(query->selection.ctx, query->sheet, node,
++            query->scope, &query->handlers, &query->selection, &query->budget, &matched);
++    if (query->error != CSS_OK) return DOM_WALK_CMD_ABORT;
++    if (!matched) return DOM_WALK_CMD_CONTINUE;
++    if (query->first) {
++        *query->first = dom_node_ref(node);
++        return DOM_WALK_CMD_ABORT;
++    }
++    if (query->count == query->capacity) {
++        size_t next = query->capacity ? 2 * query->capacity : 8;
++        dom_node **nodes = realloc(query->nodes, next * sizeof(*nodes));
++        if (!nodes) { query->error = CSS_NOMEM; return DOM_WALK_CMD_ABORT; }
++        query->nodes = nodes;
++        query->capacity = next;
++    }
++    query->nodes[query->count++] = dom_node_ref(node);
++    return DOM_WALK_CMD_CONTINUE;
++}
++
++css_error nscss_dom_query(dom_node *root, const uint8_t *selector, size_t len,
++        dom_node **first, dom_nodelist **all)
++{
++    struct dom_query query = {.handlers = selection_handler, .first = first, .budget = 1000000};
++    css_stylesheet_params params = {.params_version = CSS_STYLESHEET_PARAMS_VERSION_1,
++            .level = CSS_LEVEL_DEFAULT, .charset = "UTF-8", .url = "about:blank",
++            .resolve = nscss_resolve_url};
++    dom_node_type type;
++    if (dom_node_get_node_type(root, &type) != DOM_NO_ERR) return CSS_BADPARM;
++    if (type == DOM_DOCUMENT_NODE) {
++        if (dom_document_get_document_element((dom_document *)root, &query.scope) != DOM_NO_ERR)
++            return CSS_NOMEM;
++    } else {
++        query.scope = dom_node_ref(root);
++    }
++    query.handlers.node_is_visited = query_visited;
++    query.error = css_stylesheet_create(&params, &query.sheet);
++    if (query.error == CSS_OK) query.error = css_stylesheet_parse_selectors(query.sheet, selector, len);
++    if (query.error == CSS_OK) query.error = css_select_ctx_create(&query.selection.ctx);
++    if (query.error == CSS_OK && lwc_intern_string("*", 1, &query.selection.universal) != lwc_error_ok)
++        query.error = CSS_NOMEM;
++    if (query.error == CSS_OK &&
++            libdom_treewalk(DOM_WALK_ENABLE_ENTER, dom_query_node, root, &query) != DOM_NO_ERR)
++        query.error = CSS_NOMEM;
++    if (query.error == CSS_OK && all &&
++            dom_nodelist_snapshot(query.nodes, query.count, all) == DOM_NO_ERR) {
++        query.nodes = NULL;
++    } else if (query.error == CSS_OK && all) {
++        query.error = CSS_NOMEM;
++    }
++    if (query.nodes) {
++        for (size_t i = 0; i < query.count; ++i) dom_node_unref(query.nodes[i]);
++        free(query.nodes);
++    }
++    if (query.selection.universal) lwc_string_unref(query.selection.universal);
++    if (query.selection.ctx) css_select_ctx_destroy(query.selection.ctx);
++    if (query.sheet) css_stylesheet_destroy(query.sheet);
++    dom_node_unref(query.scope);
++    return query.error;
++}
++
+ void nscss_invalidate_style(dom_node *n)
+ {
+--- a/content/handlers/javascript/duktape/dukky.h
++++ b/content/handlers/javascript/duktape/dukky.h
+@@ -39,4 +39,5 @@
+ 					      dom_string *name,
+ 					      dom_event_target *et);
++duk_ret_t dukky_dom_query(duk_context *ctx, dom_node *root, bool all);
+ void dukky_push_event(duk_context *ctx, dom_event *evt);
+ bool dukky_event_target_push_listeners(duk_context *ctx, bool dont_create);
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -37,4 +37,5 @@
+ #include "javascript/js.h"
+ #include "javascript/content.h"
++#include "content/handlers/css/select.h"
+ 
+ #include "duktape/binding.h"
+@@ -533,4 +534,32 @@
+ {
+ 	return n >= 3 && s[0] == 0xed && (s[1] & 0xe0) == 0xa0 && (s[2] & 0xc0) == 0x80;
++}
++
++duk_ret_t dukky_dom_query(duk_context *ctx, dom_node *root, bool all)
++{
++    duk_size_t len;
++    (void)duk_to_lstring(ctx, 0, &len);
++    /* A supplementary scalar occupies six CESU-8 bytes but four UTF-8 bytes. */
++    if (len > 24576) return duk_error(ctx, DUK_ERR_RANGE_ERROR, "Selector is too long");
++    const char *selector = dukky_utf8_argument(ctx, 0, &len);
++    dom_node *first = NULL;
++    dom_nodelist *nodes = NULL;
++    css_error err = nscss_dom_query(root, (const uint8_t *)selector, len,
++            all ? NULL : &first, all ? &nodes : NULL);
++    if (err == CSS_INVALID)
++        return duk_error(ctx, DUK_ERR_SYNTAX_ERROR, "Invalid or unsupported selector");
++    if (err != CSS_OK)
++        return duk_error(ctx, DUK_ERR_RANGE_ERROR, "Selector query exceeded available resources");
++    if (!all) {
++        if (first) dukky_push_node(ctx, first); else duk_push_null(ctx);
++        dom_node_unref(first);
++        return 1;
++    }
++    dukky_push_generics(ctx, "makeListProxy");
++    duk_push_pointer(ctx, nodes);
++    dukky_create_object(ctx, PROTO_NAME(NODELIST), 1);
++    dom_nodelist_unref(nodes);
++    if (dukky_pcall(ctx, 1, false) != 0) return duk_throw(ctx);
++    return 1;
+ }
+ 
+--- a/content/handlers/javascript/duktape/Document.bnd
++++ b/content/handlers/javascript/duktape/Document.bnd
+@@ -337,4 +337,13 @@
+ 	return 1;
+ 
++%}
++
++method Document::querySelector()
++%{
++    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, false);
++%}
++method Document::querySelectorAll()
++%{
++    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, true);
+ %}
+ 
+--- a/content/handlers/javascript/duktape/Element.bnd
++++ b/content/handlers/javascript/duktape/Element.bnd
+@@ -188,4 +188,13 @@
+ 	duk_push_uint(ctx, jsret);
+ 	return 1;
++%}
++
++method Element::querySelector()
++%{
++    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, false);
++%}
++method Element::querySelectorAll()
++%{
++    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, true);
+ %}
+ 

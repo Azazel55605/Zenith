@@ -1,0 +1,175 @@
+--- a/content/handlers/html/form.c
++++ b/content/handlers/html/form.c
+@@ -2080,4 +2080,20 @@
+ 	assert(form != NULL);
+ 
++	/* User activation dispatches before reading the live action and fields.
++	 * A listener may cancel the default navigation or remove the form. */
++	if (form->node) {
++		dom_event *event;
++		bool proceed = false;
++		if (dom_event_create(&event) != DOM_NO_ERR) return NSERROR_NOMEM;
++		dom_exception err = dom_event_init(event, corestring_dom_submit, true, true);
++		if (err == DOM_NO_ERR) {
++			dom_event_set_submitter(event, submit_button ? (dom_event_target *)submit_button->node : NULL);
++			err = dom_event_target_dispatch_event(form->node, event, &proceed);
++		}
++		dom_event_unref(event);
++		if (err != DOM_NO_ERR) return NSERROR_DOM;
++		if (!proceed || !html_node_is_connected(html,form->node)) return NSERROR_OK;
++	}
++
+ 	/* Keep the submitting document's form-action scope through redirects. */
+ 	if (html->block_forms) {
+--- a/content/handlers/html/box_textarea.c
++++ b/content/handlers/html/box_textarea.c
+@@ -32,4 +32,5 @@
+ #include "desktop/textarea.h"
+ 
++#include "utils/corestrings.h"
+ #include "html/private.h"
+ #include "html/interaction.h"
+@@ -64,8 +65,15 @@
+ 	case NS_KEY_CR:
+ 		if (form) {
+-			res = form_submit(c,
+-					  html->bw,
+-					  form,
+-					  NULL);
++			struct form_control *button = form->controls;
++			while (button && button->type != GADGET_SUBMIT && button->type != GADGET_IMAGE)
++				button = button->next;
++			if (button && button->node) {
++				bool disabled = false;
++				if (dom_element_has_attribute(button->node, corestring_dom_disabled, &disabled) != DOM_NO_ERR)
++					return NSERROR_DOM;
++				if (disabled || !fire_generic_dom_event(corestring_dom_click, button->node, true, true))
++					return NSERROR_OK;
++			}
++			res = form_submit(c,html->bw,form,button);
+ 		}
+ 		break;
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -262,4 +262,5 @@
+ /* http-equiv: see below */
+ CORESTRING_DOM_STRING(id);
++CORESTRING_DOM_STRING(disabled);
+ CORESTRING_DOM_STRING(input);
+ CORESTRING_DOM_STRING(invalid);
+--- a/content/handlers/javascript/WebIDL/html.idl
++++ b/content/handlers/javascript/WebIDL/html.idl
+@@ -2286,2 +2286,10 @@
+ };
+ 
++
++[Constructor(DOMString type, optional SubmitEventInit eventInitDict)]
++interface SubmitEvent : Event {
++  readonly attribute HTMLElement? submitter;
++};
++dictionary SubmitEventInit : EventInit {
++  HTMLElement? submitter = null;
++};
+--- a/content/handlers/javascript/duktape/netsurf.bnd
++++ b/content/handlers/javascript/duktape/netsurf.bnd
+@@ -74,4 +74,5 @@
+ 
+ #include "Event.bnd"
++#include "SubmitEvent.bnd"
+ #include "KeyboardEvent.bnd"
+ 
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -715,9 +715,9 @@
+ /* Script-created wrappers own their event until collected. The event map is
+  * populated only while an actual dispatch needs to return the same wrapper. */
+-duk_ret_t dukky_create_script_event(duk_context *ctx, dom_document *doc, bool custom)
++static duk_ret_t dukky_script_event(duk_context *ctx, dom_document *doc, int kind)
+ {
+ 	dom_event *evt = NULL;
+ 	dom_string *interface = NULL;
+-	const char *name = custom ? "CustomEvent" : "Event";
++	const char *name = kind == 1 ? "CustomEvent" : "Event";
+ 	if (dom_string_create((const uint8_t *)name, strlen(name), &interface) != DOM_NO_ERR)
+ 		return DUK_RET_ERROR;
+@@ -727,8 +727,15 @@
+ 	dom_event_set_is_trusted(evt, false);
+ 	duk_push_pointer(ctx, evt);
+-	int result = dukky_create_object(ctx, custom ? PROTO_NAME(CUSTOMEVENT) : PROTO_NAME(EVENT), 1);
++	const char *prototype = kind == 2 ? PROTO_NAME(SUBMITEVENT) :
++			kind == 1 ? PROTO_NAME(CUSTOMEVENT) : PROTO_NAME(EVENT);
++	int result = dukky_create_object(ctx, prototype, 1);
+ 	dom_event_unref(evt);
+ 	if (result != DUK_EXEC_SUCCESS) return duk_throw(ctx);
+ 	return 1;
++}
++
++duk_ret_t dukky_create_script_event(duk_context *ctx, dom_document *doc, bool custom)
++{
++	return dukky_script_event(ctx,doc,custom ? 1 : 0);
+ }
+ 
+@@ -766,5 +773,6 @@
+ 	duk_size_t len;
+ 	const char *type = duk_to_lstring(ctx, 0, &len);
+-	bool custom = duk_get_current_magic(ctx);
++	int kind = duk_get_current_magic(ctx);
++	bool custom = kind == 1;
+ 	bool bubbles = event_option(ctx, "bubbles"), cancelable = event_option(ctx, "cancelable");
+ 	bool composed = event_option(ctx, "composed");
+@@ -774,5 +782,5 @@
+ 	if (duk_is_undefined(ctx, -1)) { duk_pop(ctx); duk_push_null(ctx); }
+ 	if (!dukky_heap(ctx)->owner) return DUK_RET_ERROR;
+-	int result = dukky_create_script_event(ctx, dukky_heap(ctx)->owner->document, custom);
++	int result = dukky_script_event(ctx, dukky_heap(ctx)->owner->document, kind);
+ 	if (result < 0) return result;
+ 	duk_get_prop_string(ctx, -1, PRIVATE_MAGIC);
+@@ -787,4 +795,20 @@
+ 	dom_event_set_composed(priv->evt, composed);
+ 	if (custom) { duk_dup(ctx, -2); duk_put_prop_string(ctx, -2, MAGIC(CustomDetail)); }
++	if (kind == 2) {
++		dom_node *submitter = NULL;
++		if (duk_is_object(ctx,1)) {
++			duk_get_prop_string(ctx,1,"submitter");
++			if (!duk_is_null_or_undefined(ctx,-1)) {
++				if (!dukky_instanceof(ctx,-1,PROTO_NAME(HTMLELEMENT))) return DUK_RET_TYPE_ERROR;
++				duk_get_prop_string(ctx,-1,PRIVATE_MAGIC);
++				node_private_t *node = duk_get_pointer(ctx,-1);
++				if (!node) return DUK_RET_TYPE_ERROR;
++				submitter = node->node;
++				duk_pop(ctx);
++			}
++			duk_pop(ctx);
++		}
++		dom_event_set_submitter(priv->evt,(dom_event_target *)submitter);
++	}
+ 	return 1;
+ }
+@@ -794,7 +818,7 @@
+ {
+ 	/* ... p[idx] ... proto */
+-	if (!strcmp(name, "CustomEvent") || !strcmp(name, "Event")) {
++	if (!strcmp(name, "CustomEvent") || !strcmp(name, "Event") || !strcmp(name, "SubmitEvent")) {
+ 		duk_push_c_function(ctx, event_constructor, DUK_VARARGS);
+-		duk_set_magic(ctx, -1, !strcmp(name, "CustomEvent"));
++		duk_set_magic(ctx, -1, !strcmp(name,"SubmitEvent") ? 2 : !strcmp(name,"CustomEvent"));
+ 	} else if (!strcmp(name, "Text") || !strcmp(name, "Comment")) {
+ 		duk_push_c_function(ctx, character_constructor, DUK_VARARGS);
+@@ -1561,4 +1585,5 @@
+ static const char* dukky_event_proto(dom_event *evt)
+ {
++	if (dom_event_is_submit(evt)) return PROTO_NAME(SUBMITEVENT);
+ 	const char *ret = PROTO_NAME(EVENT);
+ 	dom_string *type = NULL;
+--- /dev/null
++++ b/content/handlers/javascript/duktape/SubmitEvent.bnd
+@@ -0,0 +1,9 @@
++init SubmitEvent (struct dom_event *evt::event);
++
++getter SubmitEvent::submitter()
++%{
++	dom_event_target *node = dom_event_submitter(priv->parent.evt);
++	if (node) dukky_push_node(ctx,(dom_node *)node);
++	else duk_push_null(ctx);
++	return 1;
++%}

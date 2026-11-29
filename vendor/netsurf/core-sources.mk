@@ -12,4 +12,4 @@ include utils/nsurl/Makefile
 include desktop/Makefile
 .PHONY: sources
 sources:
-	@printf '%s\n' $(S_CONTENT) $(S_FETCHERS) $(S_UTILS) $(S_HTTP) $(S_NSURL) $(S_DESKTOP) $(S_BROWSER) $(S_IMAGE) $(S_JAVASCRIPT_BINDING) content/handlers/html/layout_grid.c
+	@printf '%s\n' $(S_CONTENT) $(S_FETCHERS) $(S_UTILS) $(S_HTTP) $(S_NSURL) $(S_DESKTOP) $(S_BROWSER) $(S_IMAGE) $(S_JAVASCRIPT_BINDING) content/handlers/html/layout_grid.c content/handlers/html/markup.c content/handlers/image/nebula_svg.c

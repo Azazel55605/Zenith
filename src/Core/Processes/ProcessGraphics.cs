@@ -409,8 +409,9 @@ internal sealed class ProcessGraphics : IDisposable
     private ProcessSurface? _surface;
     private int _handle, _opens, _presents;
     private bool _disposed;
-    public bool Live => _surface is not null && !_surface.Ended;
+    public bool Live => _surface is { } surface && !surface.Ended;
     public bool OwnsLive(int handle) => handle == _handle && Live;
+    public Func<bool>? RendererLifetime() => _surface is { } surface && !surface.Ended ? () => !surface.Ended : null;
     public void RenewBudget() { _presents = 0; }
     private readonly NativeWindowPlacement _placement;
     public ProcessGraphics(IProcessGraphicsHost? host, NativeWindowPlacement placement = default)

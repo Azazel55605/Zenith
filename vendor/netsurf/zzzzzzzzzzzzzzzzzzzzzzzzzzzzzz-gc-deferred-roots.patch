@@ -1,0 +1,85 @@
+--- a/content/handlers/javascript/duktape/duktape.c
++++ b/content/handlers/javascript/duktape/duktape.c
+@@ -9372,6 +9372,9 @@
+ 	 * multi-pass processing to avoid growing C stack without bound.
+ 	 */
+ 	duk_uint_t ms_recursion_depth;
++	duk_heaphdr **ms_deferred_roots;
++	duk_uint_t ms_deferred_count;
++	duk_bool_t ms_deferred_attempted;
+ 
+ 	/* Mark-and-sweep flags automatically active (used for critical sections). */
+ 	duk_small_uint_t ms_base_flags;
+@@ -52274,6 +52277,12 @@
+ 	}
+ }
+ 
++/* Keep a bounded list of roots deferred by the C recursion limit. Allocate
++ * only in a deep marking pass and charge it to the heap's normal allocator.
++ * The standard full-heap scan also works without any scratch memory.
++ */
++#define DUK__DEFERRED_ROOT_LIMIT 16384U
++
+ /* Mark any duk_heaphdr type.  Recursion tracking happens only here. */
+ DUK_LOCAL void duk__mark_heaphdr(duk_heap *heap, duk_heaphdr *h) {
+ 	DUK_DDD(
+@@ -52307,8 +52316,17 @@
+ 
+ 	if (heap->ms_recursion_depth >= DUK_USE_MARK_AND_SWEEP_RECLIMIT) {
+ 		DUK_D(DUK_DPRINT("mark-and-sweep recursion limit reached, marking as temproot: %p", (void *) h));
+-		DUK_HEAP_SET_MARKANDSWEEP_RECLIMIT_REACHED(heap);
++		if (!heap->ms_deferred_attempted) {
++			heap->ms_deferred_attempted = 1;
++			heap->ms_deferred_roots = (duk_heaphdr **) DUK_ALLOC_RAW(
++			    heap, DUK__DEFERRED_ROOT_LIMIT * sizeof(*heap->ms_deferred_roots));
++		}
+ 		DUK_HEAPHDR_SET_TEMPROOT(h);
++		if (heap->ms_deferred_roots != NULL && heap->ms_deferred_count < DUK__DEFERRED_ROOT_LIMIT) {
++			heap->ms_deferred_roots[heap->ms_deferred_count++] = h;
++		} else {
++			DUK_HEAP_SET_MARKANDSWEEP_RECLIMIT_REACHED(heap);
++		}
+ 		return;
+ 	}
+ 
+@@ -52549,7 +52567,19 @@
+ 
+ 	DUK_DD(DUK_DDPRINT("duk__mark_temproots_by_heap_scan: %p", (void *) heap));
+ 
+-	while (DUK_HEAP_HAS_MARKANDSWEEP_RECLIMIT_REACHED(heap)) {
++	for (;;) {
++		while (heap->ms_deferred_count != 0) {
++			hdr = heap->ms_deferred_roots[--heap->ms_deferred_count];
++#if defined(DUK_USE_DEBUG)
++			count = 0;
++			duk__handle_temproot(heap, hdr, &count);
++#else
++			duk__handle_temproot(heap, hdr);
++#endif
++		}
++		if (!DUK_HEAP_HAS_MARKANDSWEEP_RECLIMIT_REACHED(heap)) {
++			break;
++		}
+ 		DUK_DD(DUK_DDPRINT("recursion limit reached, doing heap scan to continue from temproots"));
+ 
+ #if defined(DUK_USE_DEBUG)
+@@ -53432,6 +53462,8 @@
+ #if defined(DUK_USE_LITCACHE_SIZE)
+ 	duk__wipe_litcache(heap);
+ #endif
++	DUK_ASSERT(heap->ms_deferred_count == 0 && heap->ms_deferred_roots == NULL);
++	heap->ms_deferred_attempted = (flags & DUK_MS_FLAG_EMERGENCY) != 0;
+ 	duk__mark_roots_heap(heap); /* Mark main reachability roots. */
+ #if defined(DUK_USE_REFERENCE_COUNTING)
+ 	DUK_ASSERT(heap->refzero_list == NULL); /* Always handled to completion inline in DECREF. */
+@@ -53443,6 +53475,10 @@
+ 	duk__mark_finalize_list(heap); /* Mark finalizer work list as reachability roots. */
+ #endif
+ 	duk__mark_temproots_by_heap_scan(heap); /* Temproots. */
++	if (heap->ms_deferred_roots != NULL) {
++		DUK_FREE_RAW(heap, heap->ms_deferred_roots);
++		heap->ms_deferred_roots = NULL;
++	}
+ 
+ 	/*
+ 	 *  Sweep garbage and remove marking flags, and move objects with

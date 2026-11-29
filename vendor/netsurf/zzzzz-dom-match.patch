@@ -1,0 +1,131 @@
+--- a/content/handlers/css/select.h
++++ b/content/handlers/css/select.h
+@@ -45,7 +45,8 @@
+ 		const char *charset, const char *url, bool allow_quirks);
+ 
+-/* Matches descendants in document order; first returns a referenced node. */
++enum nscss_query_axis { NSCSS_DESCENDANTS, NSCSS_SELF, NSCSS_INCLUSIVE_ANCESTORS };
++/* first receives a referenced node; all receives a static list in document order. */
+ css_error nscss_dom_query(dom_node *root, const uint8_t *selector, size_t len,
+-        dom_node **first, dom_nodelist **all);
++        dom_node **first, dom_nodelist **all, enum nscss_query_axis axis);
+ 
+ void nscss_invalidate_style(dom_node *node);
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -242,5 +242,5 @@
+ 
+ css_error nscss_dom_query(dom_node *root, const uint8_t *selector, size_t len,
+-        dom_node **first, dom_nodelist **all)
++        dom_node **first, dom_nodelist **all, enum nscss_query_axis axis)
+ {
+     struct dom_query query = {.handlers = selection_handler, .first = first, .budget = 1000000};
+@@ -262,7 +262,22 @@
+     if (query.error == CSS_OK && lwc_intern_string("*", 1, &query.selection.universal) != lwc_error_ok)
+         query.error = CSS_NOMEM;
+-    if (query.error == CSS_OK &&
+-            libdom_treewalk(DOM_WALK_ENABLE_ENTER, dom_query_node, root, &query) != DOM_NO_ERR)
+-        query.error = CSS_NOMEM;
++    if (query.error == CSS_OK && axis == NSCSS_DESCENDANTS) {
++        if (libdom_treewalk(DOM_WALK_ENABLE_ENTER, dom_query_node, root, &query) != DOM_NO_ERR)
++            query.error = CSS_NOMEM;
++    } else if (query.error == CSS_OK) {
++        dom_node *node = dom_node_ref(root);
++        while (node != NULL) {
++            dom_node *parent = NULL;
++            if (dom_node_get_node_type(node, &type) != DOM_NO_ERR) {
++                query.error = CSS_BADPARM;
++            } else if (dom_query_node(DOM_WALK_STAGE_ENTER, type, node, &query) == DOM_WALK_CMD_CONTINUE &&
++                       axis == NSCSS_INCLUSIVE_ANCESTORS &&
++                       dom_node_get_parent_node(node, &parent) != DOM_NO_ERR) {
++                query.error = CSS_NOMEM;
++            }
++            dom_node_unref(node);
++            node = parent;
++        }
++    }
+     if (query.error == CSS_OK && all &&
+             dom_nodelist_snapshot(query.nodes, query.count, all) == DOM_NO_ERR) {
+--- a/content/handlers/javascript/duktape/dukky.h
++++ b/content/handlers/javascript/duktape/dukky.h
+@@ -39,5 +39,6 @@
+ 					      dom_string *name,
+ 					      dom_event_target *et);
+-duk_ret_t dukky_dom_query(duk_context *ctx, dom_node *root, bool all);
++enum dukky_query { DUKKY_FIRST, DUKKY_ALL, DUKKY_MATCHES, DUKKY_CLOSEST };
++duk_ret_t dukky_dom_query(duk_context *ctx, dom_node *root, enum dukky_query method);
+ void dukky_push_event(duk_context *ctx, dom_event *evt);
+ bool dukky_event_target_push_listeners(duk_context *ctx, bool dont_create);
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -539,6 +539,12 @@
+ }
+ 
+-duk_ret_t dukky_dom_query(duk_context *ctx, dom_node *root, bool all)
+-{
++duk_ret_t dukky_dom_query(duk_context *ctx, dom_node *root, enum dukky_query method)
++{
++    if (duk_get_top(ctx) == 0)
++        return duk_error(ctx, DUK_ERR_TYPE_ERROR, "Missing selector");
++    bool all = method == DUKKY_ALL;
++    enum nscss_query_axis axis = NSCSS_DESCENDANTS;
++    if (method == DUKKY_MATCHES) axis = NSCSS_SELF;
++    if (method == DUKKY_CLOSEST) axis = NSCSS_INCLUSIVE_ANCESTORS;
+     duk_size_t len;
+     (void)duk_to_lstring(ctx, 0, &len);
+@@ -549,9 +555,14 @@
+     dom_nodelist *nodes = NULL;
+     css_error err = nscss_dom_query(root, (const uint8_t *)selector, len,
+-            all ? NULL : &first, all ? &nodes : NULL);
++            all ? NULL : &first, all ? &nodes : NULL, axis);
+     if (err == CSS_INVALID)
+         return duk_error(ctx, DUK_ERR_SYNTAX_ERROR, "Invalid or unsupported selector");
+     if (err != CSS_OK)
+         return duk_error(ctx, DUK_ERR_RANGE_ERROR, "Selector query exceeded available resources");
++    if (method == DUKKY_MATCHES) {
++        duk_push_boolean(ctx, first != NULL);
++        dom_node_unref(first);
++        return 1;
++    }
+     if (!all) {
+         if (first) dukky_push_node(ctx, first); else duk_push_null(ctx);
+--- a/content/handlers/javascript/duktape/Document.bnd
++++ b/content/handlers/javascript/duktape/Document.bnd
+@@ -352,9 +352,9 @@
+ method Document::querySelector()
+ %{
+-    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, false);
++    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, DUKKY_FIRST);
+ %}
+ method Document::querySelectorAll()
+ %{
+-    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, true);
++    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, DUKKY_ALL);
+ %}
+ 
+--- a/content/handlers/javascript/duktape/Element.bnd
++++ b/content/handlers/javascript/duktape/Element.bnd
+@@ -190,11 +190,21 @@
+ %}
+ 
++method Element::matches()
++%{
++    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, DUKKY_MATCHES);
++%}
++
++method Element::closest()
++%{
++    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, DUKKY_CLOSEST);
++%}
++
+ method Element::querySelector()
+ %{
+-    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, false);
++    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, DUKKY_FIRST);
+ %}
+ method Element::querySelectorAll()
+ %{
+-    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, true);
++    return dukky_dom_query(ctx, ((node_private_t *)priv)->node, DUKKY_ALL);
+ %}
+ 

@@ -2,7 +2,7 @@
 
 The native browser compiles NetSurf 3.11's HTML layout, CSS cascade, DOM,
 redraw, navigation, content cache and URL handling. The selected image handlers
-support JPEG, PNG, GIF, BMP and ICO. NetSurf's progressive PNG handler uses the pinned
+support JPEG, PNG, GIF, BMP, ICO and static SVG. NetSurf's progressive PNG handler uses the pinned
 libpng decoder with the same zlib as the browser core. The browser embeds the
 Duktape 2.7.0 interpreter and WebIDL bindings from the same NetSurf release.
 HTTP and HTTPS are registered by the Zenith frontend after
@@ -20,6 +20,10 @@ configuration selects stdio reads for those files.
 | [zlib 1.4 release](https://zlib.net/zlib-1.4.tar.gz) | `02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584` |
 | [libpng 1.6.59 release](https://downloads.sourceforge.net/project/libpng/libpng16/1.6.59/libpng-1.6.59.tar.xz) | `d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389` |
 | [IJG libjpeg 10 release](https://www.ijg.org/files/jpegsrc.v10.tar.gz) | `8b9eaa13242690ebd03e1728ab1edf97a81a78ed6e83624d493655f31ac95ab5` |
+| [core-js 3.51.0 source package](https://registry.npmjs.org/core-js/-/core-js-3.51.0.tgz) | `2a7abc3121a44b75acdf02b9bdd7408e22633f70f422fc0bd5b9e00abb17bb31` |
+| [Web Components custom-elements 1.6.1](https://registry.npmjs.org/@webcomponents/custom-elements/-/custom-elements-1.6.1.tgz) | `73e4a58ffcc80460baf8ac88aac7ff59c382a3a761574924781e4bed985a7503` |
+| [QuickJS 2026-06-04](https://bellard.org/quickjs/quickjs-2026-06-04.tar.xz) | `b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a` |
+| [Mozilla Public Suffix List, 2026-11-28](https://publicsuffix.org/list/public_suffix_list.dat) | `725151b31a994fb678da4739a47c2cf67241e0fa4430fefa4495e7db6775a4a9` |
 | Zenith source subset, `sources.tar.xz` | `987f93fe8eddee92139390af2dbc83f920151af3357b8ba8bba555b2c8a79603` |
 
 The NetSurf archive digest also matches the original tarball recorded in
@@ -39,6 +43,14 @@ zlib release retains its `LICENSE`. The libpng subset includes its `LICENSE`,
 English resources remain in the subset. The Zenith browser package installs
 the applicable notices and its corresponding source archive.
 
+Static SVG uses the two source headers and zlib license from NanoSVG commit
+`7aeda550a84c15680f7e55867896c3906299dffb`. The source package retains
+the upstream headers verbatim. The bounded NetSurf handler decodes an SVG
+image into RGBA pixels and uses the same bitmap interface as PNG. Inline
+HTML SVG goes through the DOM serializer and the same decoder. SVG images
+are limited to 256 KiB of markup and four million pixels.
+[NanoSVG source](https://github.com/fltk/nanosvg/tree/7aeda550a84c15680f7e55867896c3906299dffb)
+
 The JPEG decoder uses the upstream IJG decompression sources, portable ANSI C
 configuration and in-memory allocator. This software is based in part on the
 work of the Independent JPEG Group. The package includes IJG's full README.
@@ -49,7 +61,7 @@ images release their partial bitmaps when the decoder reaches the end of input.
 
 ## Responsive CSS and layout
 
-The cross-build applies `libcss-*.patch` to LibCSS, `libdom-*.patch` to LibDOM and the remaining patches to NetSurf. It stages the source overlays in `grid/`, `variables/` and `math/`, regenerates LibCSS’s computed-style accessors and compiles `layout_grid.c` into the HTML handler. The build fingerprint includes the relative paths and contents of the overlays, patches and archive. The signed browser’s corresponding source includes these inputs.
+The cross-build applies `libcss-*.patch` to LibCSS, `libdom-*.patch` to LibDOM, `libhubbub-*.patch` to the HTML parser and the remaining patches to NetSurf. It stages the source overlays in `grid/`, `variables/` and `math/`, regenerates LibCSS’s computed-style accessors and compiles `layout_grid.c` into the HTML handler. The build fingerprint includes the relative paths and contents of the overlays, patches and archive. The signed browser’s corresponding source includes these inputs.
 
 Media conditions are evaluated by LibCSS. When a condition changes, the HTML handler reconstructs presentation boxes from the live DOM, transfers control and image ownership and recalculates Find matches. Ordinary changes within a breakpoint use NetSurf’s reformat path. The Grid parser stores its variable-length track lists and named areas in the stylesheet’s intern table. A template accepts up to 128 authored tracks per axis. Compiled math expressions in a track list share the width evaluator and use the containing Grid’s actual dimensions. The Flexbox changes cover basis parsing, wrapping, gaps and alignment. [CSS Grid Level 1](https://www.w3.org/TR/css-grid-1/) · [CSS Flexible Box Layout](https://www.w3.org/TR/css-flexbox-1/)
 
@@ -64,15 +76,18 @@ generated parser sources are in the subset so normal package builds work offline
 with the existing host C toolchain. Installed packages carry the Duktape notice,
 generator sources, binders and the complete source needed to repeat the build.
 
+The build links the URL, URLSearchParams and selected ECMAScript collection and iterator modules from core-js into the document runtime. `tools/netsurf/web_builtins.py` verifies the archive and resolves the selected modules and their relative imports at build time. The package includes the upstream MIT notice and archive in its corresponding source.
+
 Every script-enabled document receives a private interpreter heap on first use.
 Callbacks have a 500 ms monotonic execution budget. Nested callbacks share the
-outer deadline. Interpreter allocations are limited to 4 MiB per document and
-10 MiB across the process. Duktape's embedding helpers and bytecode loading are
+outer deadline. Compiling a top-level classic script has its own 30-second budget. Interpreter
+allocations are limited to 160 MiB per document and 176 MiB across a renderer. Duktape's embedding helpers and bytecode loading are
 unavailable to page scripts. DOM text, attributes and class tokens convert
 between JavaScript's UTF-16 code units and LibDOM’s UTF-8 strings. Closing a
 document cancels its timers and detaches its native event listeners. Window
-names are scoped to one document. The Zenith HTTP transport has no cookie jar,
-and the DOM reports cookies disabled.
+names are scoped to one document. The Zenith HTTP transport stores first-party session cookies in the renderer
+for document navigations and eligible same-origin requests. Cookie headers stay
+private to the transport. Script-visible cookies use the same jar through the document binding, which enforces HttpOnly protections.
 
 ## Reproducing and building
 
@@ -120,3 +135,15 @@ gperf src/treebuilder/element-type.gperf | sed 's/^\(const struct element_type_m
 The LibCSS patch adapts the computed-value union, generated accessors and ownership logic from `src/select/assets.py`, `src/select/select_generator.py` and `src/select/properties/width.c` at revision `d991ff10e4b23b06a345540a4b243c50d7a40368`. This checkout extends the representation to minimum and maximum widths. The NetSurf patch adapts the used-width changes in `content/handlers/html/layout.c` and `layout_internal.h` from the same upstream series through revision `e1d7a346dddf7d09a9738c48ca57663f090637ef`. [LibCSS source](https://github.com/netsurf-browser/libcss/commit/d991ff10e4b23b06a345540a4b243c50d7a40368) · [NetSurf layout changes](https://github.com/netsurf-browser/netsurf/commit/e1d7a346dddf7d09a9738c48ca57663f090637ef)
 
 The local `math/` parser validates length-percentage expressions and encodes them as interned postfix instructions. Widths and Grid tracks resolve those instructions at layout using the enclosing box, element and root fonts, and actual viewport. LibCSS scales the complete author length to device pixels before rounding. At 90 and 144 DPI, both `240px` and `calc(120px + 120px)` therefore paint 225 and 360 device pixels, respectively. The supported functions are `calc()`, `min()`, `max()` and `clamp()`, including nested calls and scalar multiplication and division. A single expression accepts up to 128 instructions and 32 nested functions or groups.
+
+
+The packed DNS rules in `public-suffixes.inc` include both ICANN and private
+suffixes, in ASCII A-label order. The corresponding source is the Mozilla
+Public Suffix List named above, revision
+`a2d308560551fc115bc1ffcac4f68992748012c4`. To update, download that list,
+review the revision and hash, and run
+`python3 tools/netsurf/update-public-suffixes.py public_suffix_list.dat vendor/netsurf/public-suffixes.inc`
+with Python's `idna` package installed. Building Nebula uses the checked-in
+rules. The license is in `LICENSE-public-suffix`.
+
+The `quickjs-regexp` directory contains the standalone QuickJS regular expression engine, Unicode 17 tables, utility code and upstream MIT license from this release. Its Zenith adapter compiles both legacy and Unicode-mode patterns up to 32 KiB. The matcher uses a bounded heap backtracking stack, shares the document allocator and deadline, and reports UTF-16 capture positions. Longer legacy patterns retain the Duktape implementation. The signed package includes the QuickJS license.

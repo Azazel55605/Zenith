@@ -1,0 +1,461 @@
+--- a/content/handlers/html/csp.h
++++ b/content/handlers/html/csp.h
+@@ -77,12 +77,12 @@
+ {
+ 	size_t cursor = 0;
+ 	unsigned directives = 0;
+-	bool seen = false, invalid = false, trusted_types = false, eval_allowed = false;
++	bool seen = false, invalid = false, eval_allowed = false;
+ 	const char *value;
+ 	while ((value = llcache_handle_get_next_header(html->base.llcache,
+ 			"Content-Security-Policy", &cursor)) != NULL) {
+ 		html_read_form_policy(html, value, strlen(value), true);
+-		if (seen) invalid = true;
++
+ 		seen = true;
+ 		while (*value) {
+ 			const char *end = value + strcspn(value, ";,");
+@@ -112,19 +112,32 @@
+ 				if (!csp_is(w, "'none'") || csp_next(&at, end).len) invalid = true;
+ 			} else if (csp_is(name, "report-uri")) {
+ 				bit = 8; /* Reporting endpoints do not grant execution. */
++			} else if (csp_is(name, "require-trusted-types-for")) {
++				bit = 16;
++				if (!csp_is(w, "'script'") || csp_next(&at, end).len) invalid = true;
++				else html->trusted_types_required = true;
++			} else if (csp_is(name, "trusted-types")) {
++				bit = 32;
++				html->trusted_names_restricted = true;
++				const char *start = w.at;
++				if ((size_t)(end - start) >= sizeof(html->trusted_names)) invalid = true;
++				else {
++					memcpy(html->trusted_names, start, end - start);
++					html->trusted_names[end - start] = 0;
++				}
+ 			} else {
+-				if (csp_is(name, "trusted-types") || csp_is(name, "require-trusted-types-for"))
+-					trusted_types = true;
+ 				invalid = true;
+ 			}
+ 			if (directives & bit) invalid = true;
+ 			directives |= bit;
+-			if (*end == ',') invalid = true;
++
+ 			value = *end ? end + 1 : end;
+ 		}
+ 	}
+-	html->header_script_policy = !seen ? HTML_SCRIPT_POLICY_UNRESTRICTED :
+-		trusted_types ? HTML_SCRIPT_POLICY_TRUSTED_TYPES :
+-		invalid || !(directives & 1) || !html->script_nonce[0] || !eval_allowed ?
++	/* Multiple governing script/allowlist policies are rejected above. A
++	 * separate Trusted Types policy adds to the supported nonce policy. */
++	html->header_script_policy = invalid ? HTML_SCRIPT_POLICY_UNSUPPORTED :
++		!seen || (!(directives & 1) && (directives & (16 | 32))) ? HTML_SCRIPT_POLICY_UNRESTRICTED :
++		!(directives & 1) || !html->script_nonce[0] || !eval_allowed ?
+ 			HTML_SCRIPT_POLICY_UNSUPPORTED : HTML_SCRIPT_POLICY_NONCE;
+ }
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -666,7 +666,7 @@
+ bool html_allows_inline_handlers(struct content *c)
+ {
+ 	html_content *html = (html_content *)c;
+-	return !html->script_policy_seen && html->header_script_policy == HTML_SCRIPT_POLICY_UNRESTRICTED;
++	return !html->trusted_types_required && !html->script_policy_seen && html->header_script_policy == HTML_SCRIPT_POLICY_UNRESTRICTED;
+ }
+ 
+ void html_set_scripting(struct hlcache_handle *h, bool enable)
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -138,6 +138,8 @@
+ 	bool restrict_base_to_self, restrict_objects;
+ 	bool restrict_forms_to_self, block_forms;
+ 	char script_nonce[129];
++	bool trusted_types_required, trusted_names_restricted;
++	char trusted_names[1024];
+ 
+ 	/* Title element node */
+ 	dom_node *title;
+--- a/content/handlers/html/script.c
++++ b/content/handlers/html/script.c
+@@ -678,6 +678,16 @@
+ 			return DOM_HUBBUB_OK;
+ 		}
+ 	}
++	if (c->trusted_types_required) {
++		dom_html_script_element_flags flags;
++		if (dom_html_script_element_get_flags((dom_html_script_element *)node, &flags) != DOM_NO_ERR ||
++		    (!(flags & DOM_HTML_SCRIPT_ELEMENT_FLAG_PARSER_INSERTED) &&
++		     !js_trusted_script_matches(c->jsthread, node))) {
++			html_script_reject_external(c, node);
++			dom_string_unref(mimetype);
++			return DOM_HUBBUB_OK;
++		}
++	}
+ 	if (c->header_script_policy == HTML_SCRIPT_POLICY_NONCE) {
+ 		dom_string *nonce = NULL;
+ 		size_t len = strlen(c->script_nonce);
+--- a/content/handlers/javascript/duktape/Document.bnd
++++ b/content/handlers/javascript/duktape/Document.bnd
+@@ -130,6 +130,7 @@
+ 		duk_safe_to_string(ctx, i);
+ 	}
+ 	duk_concat(ctx, duk_get_top(ctx));
++	dukky_trusted_input(ctx, 0, DUKKY_TRUSTED_HTML, "Document write");
+ 	text = dukky_utf8_argument(ctx, 0, &text_len);
+ 	NSLOG(netsurf, DEBUG, "Writing %*s", (int)text_len, text);
+ 
+@@ -164,6 +165,7 @@
+ 		duk_safe_to_string(ctx, i);
+ 	}
+ 	duk_concat(ctx, duk_get_top(ctx));
++	dukky_trusted_input(ctx, 0, DUKKY_TRUSTED_HTML, "Document writeln");
+ 	text = dukky_utf8_argument(ctx, 0, &text_len);
+ 
+ 	NSLOG(netsurf, DEBUG, "Writeln %*s", (int)text_len, text);
+--- a/content/handlers/javascript/duktape/Element.bnd
++++ b/content/handlers/javascript/duktape/Element.bnd
+@@ -455,6 +455,7 @@
+ 	dom_string *attr_str, *value_str;
+ 	duk_size_t attr_len, value_len;
+ 	const char *attr = dukky_utf8_argument(ctx, 0, &attr_len);
++	dukky_trusted_attribute(ctx, (dom_node *)priv->parent.node, attr, attr_len, 1);
+ 	const char *value = dukky_utf8_argument(ctx, 1, &value_len);
+ 
+ 	exc = dom_string_create((const uint8_t *)attr, attr_len, &attr_str);
+@@ -622,6 +623,7 @@
+ %}
+ setter Element::innerHTML()
+ %{
++	dukky_trusted_input(ctx, 0, DUKKY_TRUSTED_HTML, "Element innerHTML");
+ 	duk_size_t size;
+ 	const char *s = dukky_utf8_argument(ctx, 0, &size);
+ 	return dukky_set_inner_html(ctx, priv->parent.node, s, size);
+--- a/content/handlers/javascript/duktape/HTMLScriptElement.bnd
++++ b/content/handlers/javascript/duktape/HTMLScriptElement.bnd
+@@ -44,10 +44,34 @@
+ setter HTMLScriptElement::htmlFor();
+ 
+ getter HTMLScriptElement::src();
+-setter HTMLScriptElement::src();
++setter HTMLScriptElement::src()
++%{
++	dom_node *node = ((node_private_t *)priv)->node;
++	dukky_trusted_script_field(ctx, node, 0, DUKKY_TRUSTED_URL, "HTMLScriptElement src");
++	duk_size_t size;
++	const char *data = dukky_utf8_argument(ctx, 0, &size);
++	dom_string *value;
++	if (dom_string_create((const uint8_t *)data, size, &value) != DOM_NO_ERR) return 0;
++	dom_exception err = dom_html_script_element_set_src((dom_html_script_element *)node, value);
++	dom_string_unref(value);
++	if (err != DOM_NO_ERR) return DUK_RET_ERROR;
++	return 0;
++%}
+ 
+ getter HTMLScriptElement::text();
+-setter HTMLScriptElement::text();
++setter HTMLScriptElement::text()
++%{
++	dom_node *node = ((node_private_t *)priv)->node;
++	dukky_trusted_script_field(ctx, node, 0, DUKKY_TRUSTED_SCRIPT, "HTMLScriptElement text");
++	duk_size_t size;
++	const char *data = dukky_utf8_argument(ctx, 0, &size);
++	dom_string *value;
++	if (dom_string_create((const uint8_t *)data, size, &value) != DOM_NO_ERR) return 0;
++	dom_exception err = dom_html_script_element_set_text((dom_html_script_element *)node, value);
++	dom_string_unref(value);
++	if (err != DOM_NO_ERR) return DUK_RET_ERROR;
++	return 0;
++%}
+ 
+ getter HTMLScriptElement::type();
+ setter HTMLScriptElement::type();
+--- a/content/handlers/javascript/duktape/Node.bnd
++++ b/content/handlers/javascript/duktape/Node.bnd
+@@ -286,6 +286,8 @@
+ 
+ setter Node::textContent()
+ %{
++	if (dukky_html_tag(priv->node, "script"))
++		dukky_trusted_script_field(ctx, priv->node, 0, DUKKY_TRUSTED_SCRIPT, "HTMLScriptElement textContent");
+ 	dom_exception exc;
+ 	dom_string *content;
+ 	duk_size_t slen;
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -46,6 +46,8 @@
+ #include "duktape/generics.js.inc"
+ #include "duktape/polyfill.js.inc"
+ #include "duktape/jobs.js.inc"
++#include "duktape/trusted_types.js.inc"
++#include "content/handlers/html/private.h"
+ #include "duktape/components.js.inc"
+ #include "content/handlers/html/private.h"
+ 
+@@ -702,7 +704,7 @@
+ 
+ /* The browser's libc arena is shared with layout, images and other tabs.
+  * Track the size of each interpreter allocation without relying on libc internals. */
+-enum { DOCUMENT_HEAP_LIMIT = 4 * 1024 * 1024, ALL_HEAPS_LIMIT = 10 * 1024 * 1024 };
++enum { DOCUMENT_HEAP_LIMIT = 64 * 1024 * 1024, ALL_HEAPS_LIMIT = 72 * 1024 * 1024 };
+ static size_t all_allocated;
+ 
+ typedef union {
+@@ -968,6 +970,8 @@
+         duk_put_prop_string(ctx, -2, OBSERVER_COLLECT);
+         return 0;
+ }
++
++#include "trusted_input.inc"
+ 
+ struct dukky_document { void *win; void *doc; };
+ 
+@@ -1052,6 +1056,7 @@
+         duk_pop(ctx);
+ 	/* ... */
+ 
++	dukky_install_trusted(ctx, env->doc);
+ 	return 0;
+ }
+ 
+--- a/content/handlers/javascript/duktape/dukky.h
++++ b/content/handlers/javascript/duktape/dukky.h
+@@ -26,6 +26,11 @@
+ #define DUKKY_H
+ 
+ duk_ret_t dukky_create_object(duk_context *ctx, const char *name, int args);
++enum dukky_trusted_kind { DUKKY_TRUSTED_HTML, DUKKY_TRUSTED_SCRIPT, DUKKY_TRUSTED_URL };
++void dukky_trusted_input(duk_context *ctx, duk_idx_t index, enum dukky_trusted_kind kind, const char *sink);
++bool dukky_html_tag(dom_node *node, const char *tag);
++void dukky_trusted_attribute(duk_context *ctx, dom_node *node, const char *attr, size_t length, duk_idx_t index);
++void dukky_trusted_script_field(duk_context *ctx, dom_node *node, duk_idx_t index, enum dukky_trusted_kind kind, const char *sink);
+ void dukky_push_dom_string(duk_context *ctx, const dom_string *str);
+ const char *dukky_utf8_argument(duk_context *ctx, duk_idx_t index, duk_size_t *length);
+ duk_bool_t dukky_push_node_stacked(duk_context *ctx);
+--- a/content/handlers/javascript/duktape/duktape.c
++++ b/content/handlers/javascript/duktape/duktape.c
+@@ -36209,6 +36209,8 @@
+ }
+ 
+ #if defined(DUK_USE_FUNCTION_BUILTIN)
++extern void dukky_trusted_compile(duk_context *ctx, duk_bool_t is_eval);
++
+ DUK_INTERNAL duk_ret_t duk_bi_function_constructor(duk_hthread *thr) {
+ 	duk_hstring *h_sourcecode;
+ 	duk_idx_t nargs;
+@@ -36218,6 +36220,7 @@
+ 	duk_hobject *outer_lex_env;
+ 	duk_hobject *outer_var_env;
+ 
++	dukky_trusted_compile(thr, 0);
+ 	/* normal and constructor calls have identical semantics */
+ 
+ 	nargs = duk_get_top(thr);
+@@ -37079,6 +37082,7 @@
+ 	duk_int_t level = -2;
+ 	duk_small_uint_t call_flags;
+ 
++	dukky_trusted_compile(thr, 1);
+ 	DUK_ASSERT(duk_get_top(thr) == 1 || duk_get_top(thr) == 2); /* 2 when called by debugger */
+ 	DUK_ASSERT(thr->callstack_top >= 1); /* at least this function exists */
+ 	DUK_ASSERT(thr->callstack_curr != NULL);
+--- a/content/handlers/javascript/duktape/netsurf.bnd
++++ b/content/handlers/javascript/duktape/netsurf.bnd
+@@ -188,6 +188,7 @@
+ %}
+ setter ShadowRoot::innerHTML()
+ %{
++	dukky_trusted_input(ctx, 0, DUKKY_TRUSTED_HTML, "ShadowRoot innerHTML");
+ 	duk_size_t size;
+ 	const char *s = dukky_utf8_argument(ctx, 0, &size);
+ 	return dukky_set_inner_html(ctx, ((node_private_t *)priv)->node, s, size);
+--- /dev/null
++++ b/content/handlers/javascript/duktape/trusted_input.inc
+@@ -0,0 +1,165 @@
++/* Document-local Trusted Types. Only the trusted bootstrap receives brand/read;
++ * objects carry immutable hidden own slots bound to that exact receiver. */
++#define TT_META MAGIC(TrustedValue)
++#define TT_CONVERT MAGIC(TrustedConverter)
++#define TT_REQUIRED MAGIC(TrustedRequired)
++#define TT_SCRIPT_SOURCE MAGIC(TrustedScriptSource)
++#define TT_SCRIPT_TEXT MAGIC(TrustedScriptText)
++
++static duk_ret_t tt_brand(duk_context *ctx)
++{
++	duk_require_object(ctx, 0);
++	duk_push_string(ctx, TT_META);
++	duk_push_bare_object(ctx);
++	duk_push_pointer(ctx, duk_get_heapptr(ctx, 0));
++	duk_put_prop_string(ctx, -2, "self");
++	duk_dup(ctx, 1); duk_put_prop_string(ctx, -2, "kind");
++	duk_dup(ctx, 2); duk_put_prop_string(ctx, -2, "text");
++	duk_def_prop(ctx, 0, DUK_DEFPROP_HAVE_VALUE);
++	return 0;
++}
++
++static bool tt_get_value(duk_context *ctx, duk_idx_t index, int kind)
++{
++	if (!duk_is_object(ctx, index)) return false;
++	index = duk_normalize_index(ctx, index);
++	duk_push_string(ctx, TT_META);
++	duk_get_prop_desc(ctx, index, 0);
++	if (duk_is_undefined(ctx, -1)) { duk_pop(ctx); return false; }
++	duk_get_prop_string(ctx, -1, "value");
++	duk_remove(ctx, -2);
++	duk_get_prop_string(ctx, -1, "self");
++	bool match = duk_get_pointer(ctx, -1) == duk_get_heapptr(ctx, index);
++	duk_pop(ctx);
++	duk_get_prop_string(ctx, -1, "kind");
++	match = match && duk_get_int_default(ctx, -1, -1) == kind;
++	duk_pop(ctx);
++	if (!match) { duk_pop(ctx); return false; }
++	duk_get_prop_string(ctx, -1, "text");
++	duk_remove(ctx, -2);
++	return true;
++}
++
++static duk_ret_t tt_read(duk_context *ctx)
++{
++	return tt_get_value(ctx, 0, duk_get_int_default(ctx, 1, -1)) ? 1 : 0;
++}
++
++static void dukky_install_trusted(duk_context *ctx, html_content *html)
++{
++	duk_eval_lstring(ctx, (const char *)trusted_types_js, trusted_types_js_len);
++	duk_push_global_object(ctx);
++	duk_push_c_function(ctx, tt_brand, 3);
++	duk_push_c_function(ctx, tt_read, 2);
++	if (html->trusted_names_restricted) duk_push_string(ctx, html->trusted_names);
++	else duk_push_null(ctx);
++	duk_push_boolean(ctx, html->trusted_types_required);
++	duk_call(ctx, 5);
++	duk_push_heap_stash(ctx);
++	duk_insert(ctx, -2);
++	duk_put_prop_string(ctx, -2, TT_CONVERT);
++	duk_push_boolean(ctx, html->trusted_types_required);
++	duk_put_prop_string(ctx, -2, TT_REQUIRED);
++	duk_pop(ctx);
++}
++
++static bool tt_required(duk_context *ctx)
++{
++	duk_push_heap_stash(ctx);
++	duk_get_prop_string(ctx, -1, TT_REQUIRED);
++	bool enabled = duk_get_boolean(ctx, -1);
++	duk_pop_2(ctx);
++	return enabled;
++}
++
++void dukky_trusted_input(duk_context *ctx, duk_idx_t index, enum dukky_trusted_kind kind, const char *sink)
++{
++	index = duk_normalize_index(ctx, index);
++	if (!tt_required(ctx) && duk_is_string(ctx, index)) return;
++	duk_push_heap_stash(ctx);
++	duk_get_prop_string(ctx, -1, TT_CONVERT);
++	duk_remove(ctx, -2);
++	duk_dup(ctx, index); duk_push_int(ctx, kind); duk_push_string(ctx, sink);
++	duk_call(ctx, 3);
++	duk_replace(ctx, index);
++}
++
++/* Called by both intrinsic compiler entry points, including indirect calls.
++ * A bootstrap with no document policy keeps Duktape's ordinary eval semantics. */
++void dukky_trusted_compile(duk_context *ctx, duk_bool_t eval)
++{
++	duk_idx_t count = duk_get_top(ctx);
++	if (!count) return;
++	if (eval && tt_get_value(ctx, 0, DUKKY_TRUSTED_SCRIPT)) { duk_replace(ctx, 0); return; }
++	if (!tt_required(ctx)) return;
++	if (eval) {
++		if (duk_is_string(ctx, 0)) dukky_trusted_input(ctx, 0, DUKKY_TRUSTED_SCRIPT, "eval");
++		return;
++	}
++	/* No author string may become a parameter or body implicitly. The
++	 * multi-argument dynamic Function default-policy algorithm is unsupported. */
++	for (duk_idx_t i = 0; i < count; i++) {
++		if (!tt_get_value(ctx, i, DUKKY_TRUSTED_SCRIPT))
++			duk_error(ctx, DUK_ERR_TYPE_ERROR, "Function requires TrustedScript");
++		duk_replace(ctx, i);
++	}
++}
++
++bool dukky_html_tag(dom_node *node, const char *tag)
++{
++	dom_string *ns = NULL, *local = NULL;
++	bool match = dom_node_get_namespace(node, &ns) == DOM_NO_ERR && ns &&
++		dom_string_isequal(ns, corestring_dom_html_namespace) &&
++		dom_node_get_local_name(node, &local) == DOM_NO_ERR && local &&
++		strlen(tag) == dom_string_byte_length(local) &&
++		!strncasecmp(dom_string_data(local), tag, strlen(tag));
++	if (local) dom_string_unref(local);
++	if (ns) dom_string_unref(ns);
++	return match;
++}
++
++void dukky_trusted_script_field(duk_context *ctx, dom_node *node, duk_idx_t index, enum dukky_trusted_kind kind, const char *sink)
++{
++	index = duk_normalize_index(ctx, index);
++	dukky_trusted_input(ctx, index, kind, sink);
++	if (!tt_required(ctx)) return;
++	dukky_push_node(ctx, node);
++	duk_dup(ctx, index);
++	duk_put_prop_string(ctx, -2, kind == DUKKY_TRUSTED_URL ? TT_SCRIPT_SOURCE : TT_SCRIPT_TEXT);
++	duk_pop(ctx);
++}
++
++void dukky_trusted_attribute(duk_context *ctx, dom_node *node, const char *attr, size_t size, duk_idx_t index)
++{
++	if (size == 3 && !strncasecmp(attr, "src", size) && dukky_html_tag(node, "script"))
++		dukky_trusted_script_field(ctx, node, index, DUKKY_TRUSTED_URL, "Element setAttribute");
++	else if (size == 6 && !strncasecmp(attr, "srcdoc", size) && dukky_html_tag(node, "iframe"))
++		dukky_trusted_input(ctx, index, DUKKY_TRUSTED_HTML, "Element setAttribute");
++	else if (size > 2 && !strncasecmp(attr, "on", 2))
++		dukky_trusted_input(ctx, index, DUKKY_TRUSTED_SCRIPT, "Element setAttribute");
++}
++
++static duk_ret_t tt_match_slot(duk_context *ctx, void *data)
++{
++	dom_node *node = data;
++	dom_string *value = NULL;
++	if (dom_element_get_attribute(node, corestring_dom_src, &value) != DOM_NO_ERR) return 0;
++	bool source = value != NULL;
++	if (!source && dom_node_get_text_content(node, &value) != DOM_NO_ERR) return 0;
++	if (!value) return 0;
++	dukky_push_node(ctx, node);
++	duk_get_prop_string(ctx, -1, source ? TT_SCRIPT_SOURCE : TT_SCRIPT_TEXT);
++	dukky_push_dom_string(ctx, value);
++	dom_string_unref(value);
++	duk_push_boolean(ctx, duk_strict_equals(ctx, -2, -1));
++	return 1;
++}
++
++bool js_trusted_script_matches(jsthread *thread, dom_node *node)
++{
++	if (!thread || thread->pending_destroy) return false;
++	duk_context *ctx = thread->ctx;
++	bool match = duk_safe_call(ctx, tt_match_slot, node, 0, 1) == DUK_EXEC_SUCCESS && duk_get_boolean(ctx, -1);
++	duk_pop(ctx);
++	return match;
++}
+--- a/content/handlers/javascript/js.h
++++ b/content/handlers/javascript/js.h
+@@ -157,6 +157,8 @@
+  * by the context provided.  The JS implementation must then scan the element
+  * for on* attributes and register appropriate listeners for those handlers.
+  */
++bool js_trusted_script_matches(jsthread *thread, struct dom_node *node);
++
+ void js_handle_new_element(jsthread *thread, struct dom_element *node);
+ 
+ /**
+--- a/content/handlers/javascript/none/none.c
++++ b/content/handlers/javascript/none/none.c
+@@ -80,6 +80,8 @@
+ 	return true;
+ }
+ 
++bool js_trusted_script_matches(jsthread *thread, struct dom_node *node) { return false; }
++
+ void js_handle_new_element(jsthread *thread, struct dom_element *node)
+ {
+ }

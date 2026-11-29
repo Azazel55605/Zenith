@@ -1,0 +1,104 @@
+--- a/include/netsurf/fetch.h
++++ b/include/netsurf/fetch.h
+@@ -45,6 +45,10 @@
+ 	const char *(*filetype)(const char *unix_path);
+ 
+ 	/* Optional entries */
++
++	/** Return a caller-owned string of script-visible cookies for this document. */
++	char *(*document_cookies)(struct nsurl *url);
++	void (*set_document_cookie)(struct nsurl *url, const char *value, size_t length);
+ 
+ 	/**
+ 	 * Translate resource to full url.
+--- a/content/handlers/javascript/duktape/dukky.h
++++ b/content/handlers/javascript/duktape/dukky.h
+@@ -78,6 +78,7 @@
+ 
+ /* Log the current stack frame if possible */
+ #include "javascript/js.h"
++struct nsurl *dukky_cookie_url(duk_context *ctx, dom_node *document);
+ jsthread *dukky_hold_callback(duk_context *ctx);
+ void dukky_release_callback(jsthread *thread);
+ 
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -31,6 +31,7 @@
+ #include "netsurf/inttypes.h"
+ #include "utils/errors.h"
+ #include "netsurf/misc.h"
++#include "netsurf/fetch.h"
+ #include "desktop/gui_internal.h"
+ #include "utils/utils.h"
+ #include "utils/nsoption.h"
+@@ -2089,6 +2090,24 @@
+ 	return heap->owner;
+ }
+ 
++/* A detached document or a document from a different realm has no cookie jar. */
++nsurl *dukky_cookie_url(duk_context *ctx, dom_node *document)
++{
++	jsheap *heap = dukky_heap(ctx);
++	jsthread *owner = heap->owner;
++	if (!owner || heap->closed || owner->pending_destroy || !owner->document ||
++	    (document && document != (dom_node *)owner->document) ||
++	    !guit->fetch->document_cookies || !guit->fetch->set_document_cookie)
++		return NULL;
++	struct html_content *html = NULL;
++	dom_node_get_user_data(owner->document, corestring_dom___ns_key_html_content_data, &html);
++	if (!html || !html->enable_scripting)
++		return NULL;
++	nsurl *url = html->session_url ? html->session_url : content_get_url(&html->base);
++	enum nsurl_scheme_type scheme = nsurl_get_scheme_type(url);
++	return scheme == NSURL_SCHEME_HTTP || scheme == NSURL_SCHEME_HTTPS ? url : NULL;
++}
++
+ void dukky_release_callback(jsthread *thread)
+ {
+ 	dukky_leave_thread(thread);
+--- a/content/handlers/javascript/duktape/Document.bnd
++++ b/content/handlers/javascript/duktape/Document.bnd
+@@ -16,6 +16,8 @@
+ #include "content/hlcache.h"
+ #include "html/private.h"
+ #include "content/urldb.h"
++#include "desktop/gui_internal.h"
++#include "netsurf/fetch.h"
+ 
+ 
+ static struct html_content *document_content(dom_node *node)
+@@ -514,14 +516,20 @@
+ 
+ getter Document::cookie()
+ %{
+-	/* The Zenith transport has no cookie jar. */
+-	duk_push_string(ctx, "");
++	nsurl *url = dukky_cookie_url(ctx, priv->parent.node);
++	char *value = url ? guit->fetch->document_cookies(url) : NULL;
++	duk_push_string(ctx, value ? value : "");
++	free(value);
+ 	return 1;
+ %}
+ 
+ setter Document::cookie()
+ %{
+-	/* The Zenith transport has no cookie jar. */
++	duk_size_t length;
++	const char *value = dukky_utf8_argument(ctx, 0, &length);
++	nsurl *url = dukky_cookie_url(ctx, priv->parent.node);
++	if (url && value)
++		guit->fetch->set_document_cookie(url, value, length);
+ 	return 0;
+ %}
+ 
+--- a/content/handlers/javascript/duktape/Navigator.bnd
++++ b/content/handlers/javascript/duktape/Navigator.bnd
+@@ -69,7 +69,7 @@
+ 
+ getter Navigator::cookieEnabled()
+ %{
+-	duk_push_boolean(ctx, false);
++	duk_push_boolean(ctx, dukky_cookie_url(ctx, NULL) != NULL);
+ 	return 1;
+ %}
+ 

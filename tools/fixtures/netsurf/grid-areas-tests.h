@@ -33,10 +33,26 @@ static void check_named_grid_areas(void)
           ".mixed{display:grid;grid-auto-columns:calc(50px + 1rem);grid-auto-flow:column;height:4px;"
           "grid-template-columns:repeat(2,clamp(10px,7%,41px));width:500px}"
           ".mixed div{background:#eb3213}.mixed div+div{background:#214516}.mixed div+div+div{background:#cabc22}"
+          ".promoted{display:grid;width:437px;column-gap:4px;grid-template-columns:16px repeat(4, 1fr) 1px}"
+          ".contents{display:contents;padding:45px;border:3px solid red;background:red;color:#ff4422}"
+          ".wide-result{grid-column:2 / span 4;height:9px;background:currentColor}"
+          ".last-result{grid-column:6;height:9px;background:#05c461}"
+          ".outer{container: shell / inline-size;width:240px}.inner{container-name: region shell;"
+          "container-type:inline-size;width:120px}.box-a,.box-b{width:11px;height:4px;background:#931662}"
+          ".box-b{background:#68411b}@container shell (min-width:200px){.box-a,.box-b{width:54px}}"
+          "@container region (100px < inline-size < 150px){.box-b{width:21px}}"
+          "@container missing (min-width:1px){.box-a,.box-b{width:89px}}"
+          "@container shell (block-size < 999px){.box-a,.box-b{height:47px}}"
+          ".flow{width:50%;container-type:inline-size}.flag-b{background:#ea732d;width:9px;height:3px}"
+          "@container (min-width:290px){.flag-b{width:42px}}"
           "</style><div class=board><main></main><header></header><nav></nav></div>"
           "<section class=listing><div></div><div></div></section><div class=flag></div>"
           "<div class=measure><div></div></div><div class='measure big'><div></div></div>"
-          "<div class=mixed><div></div><div></div><div></div></div>", file);
+          "<div class=mixed><div></div><div></div><div></div></div>"
+          "<section class=promoted><article class=contents><div class=contents><div class=wide-result></div></div>"
+          "<div class=last-result></div></article></section>"
+          "<section class=outer><div class=box-a></div><section class=inner>"
+          "<div class=box-b></div></section></section><section class=flow><div class=flag-b></div></section>", file);
     assert(fclose(file) == 0);
     enter_address(path);
     await_document("News grid");
@@ -54,6 +70,20 @@ static void check_named_grid_areas(void)
     expect_layout_box(0xffeb3213, 0, 68, 35, 4);
     expect_layout_box(0xff214516, 35, 68, 35, 4);
     expect_layout_box(0xffcabc22, 70, 68, 66, 4);
+    expect_layout_box(0xffff4422, 20, 72, 412, 9);
+    expect_layout_box(0xff05c461, 436, 72, 1, 9);
+    expect_layout_box(0xff931662, 0, 81, 54, 4);
+    expect_layout_box(0xff68411b, 0, 85, 21, 4);
+    bool sidebar = W.sidebar_hidden;
+    struct hlcache_handle *page = browser_window_get_content(window.browser);
+    for (unsigned i = 0; i < 3; i++) {
+        if (i) toggle_sidebar();
+        run_alarms();
+        assert(browser_window_get_content(window.browser) == page && render_page(&window, page_rect()));
+        expect_layout_box(0xffea732d, 0, 89, page_rect().w / 2 >= 290 ? 42 : 9, 3);
+    }
+    assert(W.sidebar_hidden == sidebar);
+    puts("PASS named container size, nested names and responsive reflow on the same document");
     assert(browser_set_dpi(dpi) == NSERROR_OK);
     puts("PASS named areas, template and automatic grid shorthands, math on explicit/repeated/implicit tracks, nested @supports/@media, cascade and invalid declarations");
 }

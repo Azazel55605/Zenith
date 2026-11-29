@@ -1,0 +1,447 @@
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -263,7 +263,7 @@
+ box_get_style(html_content *c,
+ 	      const css_computed_style *parent_style,
+ 	      const css_computed_style *root_style,
+-	      dom_node *n)
++	      dom_node *n, css_select_ctx *document_ctx, struct cssom_node **cache)
+ {
+ 	dom_string *s = NULL;
+ 	css_stylesheet *inline_style = NULL;
+@@ -294,7 +294,9 @@
+ 	}
+ 
+ 	/* Populate selection context */
++	ctx.cssom_cache = cache;
+ 	ctx.ctx = html_css_for_node(c, n);
++	if (!ctx.ctx) ctx.ctx = document_ctx;
+ 	if (!ctx.ctx) {
+ 		if (inline_style) css_stylesheet_destroy(inline_style);
+ 		return NULL;
+@@ -318,6 +320,72 @@
+ 	return styles;
+ }
+ 
++
++/* Resolve a live CSSOM read against the same selectors, inline declarations and
++ * inheritance as box construction.  display:none and parsing-time nodes need
++ * this even when no layout box for the element exists yet. */
++css_select_results *html_element_style(html_content *html, dom_node *node)
++{
++	if (!html_node_is_connected(html, node))
++		return NULL;
++
++	dom_node **path = NULL;
++	size_t count = 0, capacity = 0;
++	dom_node *next = dom_node_ref(node);
++	while (next != NULL) {
++		dom_node_type type;
++		if (dom_node_get_node_type(next, &type) != DOM_NO_ERR)
++			goto failed;
++		if (type == DOM_DOCUMENT_NODE)
++			break;
++		if (type != DOM_ELEMENT_NODE)
++			goto failed;
++		if (count == capacity) {
++			capacity = capacity ? capacity * 2 : 16;
++			dom_node **grown = realloc(path, capacity * sizeof(*path));
++			if (!grown) goto failed;
++			path = grown;
++		}
++		path[count++] = next;
++		next = NULL;
++		if (dom_flat_parent(path[count-1], &next) != DOM_NO_ERR)
++			goto failed;
++	}
++	/* A slotted-out node can be connected but absent from the flat tree. */
++	if (next != (dom_node *)html->document || !count)
++		goto failed;
++	dom_node_unref(next);
++
++	css_select_ctx *temporary = NULL;
++	if (!html->unit_len_ctx.device_dpi) html_get_dimensions(html);
++	if (!html->select_ctx && html->stylesheet_count &&
++	    html_css_new_selection_context(html, &temporary) != NSERROR_OK)
++		temporary = NULL;
++	struct cssom_node *cache = NULL;
++	css_select_results *root = NULL, *parent = NULL;
++	while (count) {
++		node = path[--count];
++		css_select_results *selected = box_get_style(html,
++			parent ? parent->styles[CSS_PSEUDO_ELEMENT_NONE] : NULL,
++			root ? root->styles[CSS_PSEUDO_ELEMENT_NONE] : NULL, node, temporary, &cache);
++		dom_node_unref(node);
++		if (parent && parent != root) css_select_results_destroy(parent);
++		parent = selected;
++		if (!parent) break;
++		if (!root) root = parent;
++	}
++	if (root && root != parent) css_select_results_destroy(root);
++	nscss_cssom_clear(cache);
++	if (temporary) css_select_ctx_destroy(temporary);
++	while (count) dom_node_unref(path[--count]);
++	free(path);
++	return parent;
++failed:
++	dom_node_unref(next);
++	while (count) dom_node_unref(path[--count]);
++	free(path);
++	return NULL;
++}
+ 
+ /**
+  * Construct the box required for a generated element.
+@@ -550,7 +618,7 @@
+ 	}
+ 
+ 	styles = box_get_style(ctx->content, props.parent_style, root_style,
+-			ctx->n);
++			ctx->n, NULL, NULL);
+ 	if (styles == NULL)
+ 		return false;
+ 
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -354,6 +354,7 @@
+  * Construct an event and fire it at the DOM
+  *
+  */
++css_select_results *html_element_style(html_content *html, dom_node *node);
+ bool html_node_is_connected(html_content *html, dom_node *node);
+ void html_dom_modified(html_content *html);
+ 
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -365,6 +365,58 @@
+  * \return Pointer to selection results (containing computed styles),
+  *         or NULL on failure
+  */
++/* Do not expose visited-link state or reuse the painter's cached :visited
++ * matches. LibCSS also needs parent node data for custom property inheritance. */
++struct cssom_node {
++	void *node, *data;
++	struct cssom_node *next;
++};
++
++static css_error cssom_unvisited(void *pw, void *node, bool *match)
++{
++	*match = false;
++	return CSS_OK;
++}
++
++static css_error cssom_get_data(void *pw, void *node, void **data)
++{
++	nscss_select_ctx *ctx = pw;
++	for (struct cssom_node *e = *ctx->cssom_cache; e; e = e->next) {
++		if (e->node == node) { *data = e->data; return CSS_OK; }
++	}
++	*data = NULL;
++	return CSS_OK;
++}
++
++static css_error cssom_set_data(void *pw, void *node, void *data)
++{
++	nscss_select_ctx *ctx = pw;
++	for (struct cssom_node *e = *ctx->cssom_cache; e; e = e->next) {
++		if (e->node == node) {
++			if (e->data) css_libcss_node_data_handler(&selection_handler,
++					CSS_NODE_DELETED, NULL, node, NULL, e->data);
++			e->data = data;
++			return CSS_OK;
++		}
++	}
++	struct cssom_node *entry = malloc(sizeof(*entry));
++	if (!entry) return CSS_NOMEM;
++	*entry = (struct cssom_node){node, data, *ctx->cssom_cache};
++	*ctx->cssom_cache = entry;
++	return CSS_OK;
++}
++
++void nscss_cssom_clear(struct cssom_node *entry)
++{
++	while (entry) {
++		struct cssom_node *next = entry->next;
++		if (entry->data) css_libcss_node_data_handler(&selection_handler,
++				CSS_NODE_DELETED, NULL, entry->node, NULL, entry->data);
++		free(entry);
++		entry = next;
++	}
++}
++
+ css_select_results *nscss_get_style(nscss_select_ctx *ctx, dom_node *n,
+ 		const css_media *media,
+ 		const css_unit_ctx *unit_len_ctx,
+@@ -375,9 +427,18 @@
+ 	int pseudo_element;
+ 	css_error error;
+ 
++	css_select_handler cssom_handler;
++	css_select_handler *handler = &selection_handler;
++	if (ctx->cssom_cache) {
++		cssom_handler = selection_handler;
++		cssom_handler.node_is_visited = cssom_unvisited;
++		cssom_handler.get_libcss_node_data = cssom_get_data;
++		cssom_handler.set_libcss_node_data = cssom_set_data;
++		handler = &cssom_handler;
++	}
+ 	/* Select style for node */
+ 	error = css_select_style(ctx->ctx, n, unit_len_ctx, media, inline_style,
+-			&selection_handler, ctx, &styles);
++			handler, ctx, &styles);
+ 
+ 	if (error != CSS_OK || styles == NULL) {
+ 		/* Failed selecting partial style -- bail out */
+--- a/content/handlers/css/select.h
++++ b/content/handlers/css/select.h
+@@ -31,9 +31,13 @@
+ /**
+  * Selection context
+  */
++struct cssom_node;
++void nscss_cssom_clear(struct cssom_node *entry);
++
+ typedef struct nscss_select_ctx
+ {
+ 	css_select_ctx *ctx;
++	struct cssom_node **cssom_cache;
+ 	bool quirks;
+ 	struct nsurl *base_url;
+ 	lwc_string *universal;
+--- a/content/handlers/javascript/duktape/Window.bnd
++++ b/content/handlers/javascript/duktape/Window.bnd
+@@ -29,6 +29,7 @@
+ #include "netsurf/inttypes.h"
+ 
+ #include "content/handlers/javascript/duktape/window_fetch.inc"
++#include "content/handlers/javascript/duktape/computed_style.inc"
+ 
+ #include "desktop/history_state.h"
+ 
+@@ -944,3 +945,8 @@
+ setter Window::onwaiting();
+ getter Window::onwheel();
+ setter Window::onwheel();
++
++method Window::getComputedStyle()
++%{
++	return css_style_declaration(ctx);
++%}
+--- /dev/null
++++ b/content/handlers/javascript/duktape/computed_style.inc
+@@ -0,0 +1,215 @@
++/* Live, read-only CSSOM properties exposed by the LibCSS backend. */
++
++#include <libcss/unit.h>
++
++enum computed_property {
++	CS_BACKGROUND, CS_COLOR, CS_DIRECTION, CS_DISPLAY, CS_FONT_SIZE,
++	CS_OPACITY, CS_OVERFLOW_X, CS_OVERFLOW_Y, CS_POSITION, CS_VISIBILITY, CS_COUNT
++};
++
++static const struct { const char *css, *idl; } computed_names[CS_COUNT] = {
++	{"background-color","backgroundColor"}, {"color","color"}, {"direction","direction"},
++	{"display","display"}, {"font-size","fontSize"}, {"opacity","opacity"},
++	{"overflow-x","overflowX"}, {"overflow-y","overflowY"}, {"position","position"},
++	{"visibility","visibility"}
++};
++
++static const char *const display_names[] = {
++	"", "inline", "block", "list-item", "run-in", "inline-block", "table",
++	"inline-table", "table-row-group", "table-header-group", "table-footer-group",
++	"table-row", "table-column-group", "table-column", "table-cell", "table-caption",
++	"none", "flex", "inline-flex", "grid", "inline-grid"
++};
++
++static void css_decimal(char *out, size_t capacity, css_fixed fixed)
++{
++	/* LibCSS uses ten fractional bits. Six places distinguish every value. */
++	long long value = fixed;
++	unsigned long long magnitude = value < 0 ? -value : value;
++	unsigned fraction = (unsigned)(((magnitude & 1023) * 1000000 + 512) / 1024);
++	snprintf(out, capacity, "%s%u.%06u", value < 0 ? "-" : "",
++		(unsigned)(magnitude >> 10), fraction);
++	size_t end = strlen(out);
++	while (end && out[end-1] == '0') out[--end] = 0;
++	if (end && out[end-1] == '.') out[--end] = 0;
++}
++
++static const char *css_property_text(html_content *html, const css_computed_style *style,
++		int property, bool root, char out[80])
++{
++	css_fixed length;
++	css_unit unit;
++	css_color color = 0;
++	unsigned value;
++	static const char *const positions[] = {"","static","relative","absolute","fixed","sticky"};
++	static const char *const visibility[] = {"","visible","hidden","collapse"};
++	static const char *const overflow[] = {"","visible","hidden","scroll","auto"};
++	switch (property) {
++	case CS_BACKGROUND:
++	case CS_COLOR:
++		if (property == CS_COLOR ||
++		    css_computed_background_color(style, &color) == CSS_BACKGROUND_COLOR_CURRENT_COLOR)
++			css_computed_color(style, &color);
++		{
++			unsigned alpha = color >> 24, red = (color >> 16) & 255,
++				 green = (color >> 8) & 255, blue = color & 255;
++			if (alpha == 255) snprintf(out, 80, "rgb(%u, %u, %u)", red, green, blue);
++			else {
++				char opacity[18];
++				css_decimal(opacity, sizeof(opacity), (alpha * 1024 + 127) / 255);
++				snprintf(out, 80, "rgba(%u, %u, %u, %s)", red, green, blue, opacity);
++			}
++			return out;
++		}
++	case CS_DIRECTION: return css_computed_direction(style) == CSS_DIRECTION_RTL ? "rtl" : "ltr";
++	case CS_DISPLAY:
++		value = css_computed_display(style, root);
++		return value < sizeof(display_names)/sizeof(*display_names) ? display_names[value] : "";
++	case CS_FONT_SIZE:
++		if (css_computed_font_size(style, &length, &unit) != CSS_FONT_SIZE_DIMENSION) return "";
++		css_decimal(out, 76, css_unit_len2css_px(style, &html->unit_len_ctx, length, unit));
++		strcat(out, "px"); return out;
++	case CS_OPACITY:
++		css_computed_opacity(style, &length);
++		css_decimal(out, 80, length); return out;
++	case CS_OVERFLOW_X:
++	case CS_OVERFLOW_Y:
++		value = property == CS_OVERFLOW_X ? css_computed_overflow_x(style) : css_computed_overflow_y(style);
++		return value < sizeof(overflow)/sizeof(*overflow) ? overflow[value] : "";
++	case CS_POSITION:
++		value = css_computed_position(style);
++		return value < sizeof(positions)/sizeof(*positions) ? positions[value] : "";
++	case CS_VISIBILITY:
++		value = css_computed_visibility(style);
++		return value < sizeof(visibility)/sizeof(*visibility) ? visibility[value] : "";
++	default: return "";
++	}
++}
++
++static node_private_t *computed_element(duk_context *ctx, duk_idx_t index)
++{
++	if (!duk_is_object(ctx, index) || !dukky_instanceof(ctx, index, PROTO_NAME(ELEMENT))) return NULL;
++	duk_push_string(ctx, PRIVATE_MAGIC);
++	duk_get_prop_desc(ctx, index, 0);
++	node_private_t *node = NULL;
++	if (duk_is_object(ctx, -1)) {
++		duk_get_prop_string(ctx, -1, "value");
++		node = duk_get_pointer(ctx, -1);
++		duk_pop(ctx);
++	}
++	duk_pop(ctx);
++	return node;
++}
++
++static duk_ret_t css_read_property(duk_context *ctx)
++{
++	int property = duk_get_current_magic(ctx);
++	if (property == -1) {
++		const char *name = duk_require_string(ctx, 0);
++		for (property = 0; property < CS_COUNT; property++)
++			if (!strcasecmp(name, computed_names[property].css)) break;
++	}
++	window_private_t *window = page_fetch_window(ctx);
++	duk_push_this(ctx);
++	duk_get_prop_string(ctx, -1, MAGIC(ComputedElement));
++	node_private_t *element = computed_element(ctx, duk_get_top_index(ctx));
++	duk_pop(ctx);
++	duk_get_prop_string(ctx, -1, MAGIC(ComputedPseudo));
++	int pseudo = duk_get_int(ctx, -1);
++	duk_pop_2(ctx);
++	if (!element || !window || window->closed_down) return DUK_RET_TYPE_ERROR;
++	char formatted[80] = "";
++	if (property < CS_COUNT && pseudo >= 0) {
++		css_select_results *selected = html_element_style(window->htmlc, element->node);
++		if (selected) {
++			if (selected->styles[pseudo]) {
++				dom_element *root = NULL;
++				dom_document_get_document_element(window->htmlc->document, &root);
++				const char *text = css_property_text(window->htmlc, selected->styles[pseudo],
++						property, (dom_node *)root == element->node, formatted);
++				if (text != formatted) snprintf(formatted, sizeof(formatted), "%s", text);
++				dom_node_unref(root);
++			}
++			css_select_results_destroy(selected);
++		}
++	}
++	duk_push_string(ctx, formatted);
++	return 1;
++}
++
++static duk_ret_t css_readonly(duk_context *ctx)
++{
++	duk_get_global_string(ctx, "DOMException");
++	duk_push_string(ctx, "A computed declaration is read-only");
++	duk_push_string(ctx, "NoModificationAllowedError");
++	duk_new(ctx, 2);
++	return duk_throw(ctx);
++}
++
++static duk_ret_t css_priority(duk_context *ctx)
++{
++	duk_push_string(ctx, "");
++	return 1;
++}
++
++static duk_ret_t css_item(duk_context *ctx)
++{
++	unsigned index = duk_to_uint(ctx, 0);
++	duk_push_string(ctx, index < CS_COUNT ? computed_names[index].css : "");
++	return 1;
++}
++
++static void css_method(duk_context *ctx, duk_idx_t receiver, const char *name,
++		duk_c_function fn, int nargs, int magic)
++{
++	duk_push_string(ctx, name);
++	duk_push_c_function(ctx, fn, nargs);
++	duk_set_magic(ctx, -1, magic);
++	duk_def_prop(ctx, receiver, DUK_DEFPROP_HAVE_VALUE | DUK_DEFPROP_SET_WRITABLE |
++			DUK_DEFPROP_SET_CONFIGURABLE);
++}
++
++static duk_ret_t css_style_declaration(duk_context *ctx)
++{
++	if (!computed_element(ctx, 0)) return DUK_RET_TYPE_ERROR;
++	enum css_pseudo_element pseudo = CSS_PSEUDO_ELEMENT_NONE;
++	bool supported = true;
++	const char *name = duk_get_string(ctx, 1);
++	if (name && *name && strcmp(name, "null") && strcmp(name, "undefined")) {
++		if (*name == ':') name++;
++		if (*name == ':') name++;
++		if (!strcasecmp(name, "before")) pseudo = CSS_PSEUDO_ELEMENT_BEFORE;
++		else if (!strcasecmp(name, "after")) pseudo = CSS_PSEUDO_ELEMENT_AFTER;
++		else if (!strcasecmp(name, "first-letter")) pseudo = CSS_PSEUDO_ELEMENT_FIRST_LETTER;
++		else if (!strcasecmp(name, "first-line")) pseudo = CSS_PSEUDO_ELEMENT_FIRST_LINE;
++		else supported = false;
++	}
++	if (dukky_create_object(ctx, PROTO_NAME(CSSSTYLEDECLARATION), 0) != DUK_EXEC_SUCCESS)
++		return duk_throw(ctx);
++	duk_idx_t declaration = duk_get_top_index(ctx);
++	duk_dup(ctx, 0); duk_put_prop_string(ctx, declaration, MAGIC(ComputedElement));
++	duk_push_int(ctx, supported ? (int)pseudo : -1);
++	duk_put_prop_string(ctx, declaration, MAGIC(ComputedPseudo));
++	for (int i = 0; i < CS_COUNT; i++) {
++		const char *keys[] = {computed_names[i].css, computed_names[i].idl};
++		for (size_t k = 0; k < 2; k++) {
++			if (k && !strcmp(keys[0], keys[1])) break;
++			duk_push_string(ctx, keys[k]);
++			duk_push_c_function(ctx, css_read_property, 0); duk_set_magic(ctx, -1, i);
++			duk_push_c_function(ctx, css_readonly, 1);
++			duk_def_prop(ctx, declaration, DUK_DEFPROP_HAVE_GETTER | DUK_DEFPROP_HAVE_SETTER | DUK_DEFPROP_SET_ENUMERABLE);
++		}
++	}
++	css_method(ctx, declaration, "getPropertyValue", css_read_property, 1, -1);
++	css_method(ctx, declaration, "getPropertyPriority", css_priority, 1, 0);
++	css_method(ctx, declaration, "item", css_item, 1, 0);
++	duk_push_string(ctx, "length"); duk_push_uint(ctx, CS_COUNT);
++	duk_def_prop(ctx, declaration, DUK_DEFPROP_HAVE_VALUE);
++	duk_push_string(ctx, "cssText"); duk_push_c_function(ctx, css_priority, 0); duk_push_c_function(ctx, css_readonly, 1);
++	duk_def_prop(ctx, declaration, DUK_DEFPROP_HAVE_GETTER | DUK_DEFPROP_HAVE_SETTER);
++	const char *mutators[] = {"setProperty", "removeProperty", "setPropertyPriority", "setPropertyValue"};
++	for (unsigned i = 0; i < sizeof(mutators)/sizeof(*mutators); i++) {
++		css_method(ctx, declaration, mutators[i], css_readonly, DUK_VARARGS, 0);
++	}
++	return 1;
++}

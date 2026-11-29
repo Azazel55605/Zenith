@@ -1,0 +1,48 @@
+--- a/content/handlers/javascript/duktape/duktape.c
++++ b/content/handlers/javascript/duktape/duktape.c
+@@ -4513,6 +4513,7 @@
+ #define DUK_RE_FLAG_IGNORE_CASE (1U << 1)
+ #define DUK_RE_FLAG_MULTILINE   (1U << 2)
+ #define DUK_RE_FLAG_UNICODE     (1U << 3)
++#define DUK_RE_FLAG_HEAP_MATCH  (1U << 4) /* private bytecode format */
+ 
+ struct duk_re_matcher_ctx {
+ 	duk_hthread *thr;
+@@ -43456,7 +43457,7 @@
+ 			duk_dup_2(thr);
+ 
+ 			#if defined(DUK_USE_REGEXP_SUPPORT)
+-			if (is_regexp && zenith_regexp_unicode(thr)) {
++			if (is_regexp && (zenith_regexp_flags(thr) & DUK_RE_FLAG_HEAP_MATCH)) {
+ 				duk_get_prop_string(thr, 4, "groups");
+ 				if (duk_is_undefined(thr, -1)) duk_pop(thr);
+ 			}
+@@ -43530,7 +43531,7 @@
+ 				default: {
+ #if defined(DUK_USE_REGEXP_SUPPORT)
+ 					duk_int_t capnum, captmp, capadv;
+-					if (is_regexp && ch2 == '<' && zenith_regexp_unicode(thr)) {
++					if (is_regexp && ch2 == '<' && (zenith_regexp_flags(thr) & DUK_RE_FLAG_HEAP_MATCH)) {
+ 						const duk_uint8_t *close = memchr(r + 1, '>', left - 1);
+ 						if (close) {
+ 							duk_get_prop_string(thr, 4, "groups");
+@@ -91908,8 +91909,8 @@
+ 	re_ctx.lex.token_limit = DUK_RE_COMPILE_TOKEN_LIMIT;
+ 	re_ctx.recursion_limit = DUK_USE_REGEXP_COMPILER_RECLIMIT;
+ 	re_ctx.re_flags = duk__parse_regexp_flags(thr, h_flags);
+-	if (re_ctx.re_flags & DUK_RE_FLAG_UNICODE) {
+-		zenith_regexp_compile(thr, h_pattern, re_ctx.re_flags);
++	if ((re_ctx.re_flags & DUK_RE_FLAG_UNICODE) || DUK_HSTRING_GET_BYTELEN(h_pattern) <= ZENITH_REGEXP_MAX_PATTERN) {
++		zenith_regexp_compile(thr, h_pattern, re_ctx.re_flags | DUK_RE_FLAG_HEAP_MATCH);
+ 		duk_remove(thr, -4); /* pattern */
+ 		duk_remove(thr, -3); /* flags */
+ 		return;
+@@ -92785,7 +92786,7 @@
+ 	h_bytecode =
+ 	    duk_require_hstring(thr, -1); /* no regexp instance should exist without a non-configurable bytecode property */
+ 	DUK_ASSERT(h_bytecode != NULL);
+-	if (DUK_HSTRING_GET_DATA(h_bytecode)[0] & DUK_RE_FLAG_UNICODE) {
++	if (DUK_HSTRING_GET_DATA(h_bytecode)[0] & DUK_RE_FLAG_HEAP_MATCH) {
+ 		zenith_regexp_match(thr, h_input, DUK_HSTRING_GET_DATA(h_bytecode), force_global);
+ 		return;
+ 	}

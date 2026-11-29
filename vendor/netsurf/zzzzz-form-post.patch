@@ -1,0 +1,448 @@
+--- a/content/handlers/html/box_textarea.c
++++ b/content/handlers/html/box_textarea.c
+@@ -63,7 +63,7 @@
+ 	case NS_KEY_NL:
+ 	case NS_KEY_CR:
+ 		if (form) {
+-			res = form_submit(content_get_url(c),
++			res = form_submit(c,
+ 					  html->bw,
+ 					  form,
+ 					  NULL);
+--- a/content/handlers/html/csp.h
++++ b/content/handlers/html/csp.h
+@@ -2,6 +2,7 @@
+  * bounded HTTP field values. Unknown restrictions leave scripting disabled. */
+ #include <string.h>
+ #include <strings.h>
++#include "utils/ascii.h"
+ #include "content/llcache.h"
+ 
+ struct csp_word { const char *at; size_t len; };
+@@ -40,6 +41,36 @@
+ 	return true;
+ }
+ 
++/* Enforce the intersection of policies. An unfamiliar action source does not
++ * authorise a destination. Policy words here may also come from HTML meta. */
++void html_read_form_policy(html_content *html, const char *text, size_t length, bool response)
++{
++	const char *limit = text + length;
++	while (text < limit) {
++		const char *end = text, *p = text;
++		while (end < limit && *end != ';' && *end != ',') end++;
++		bool form = false, sandbox = false, allowed = false, directive = true;
++		while (p < end) {
++			while (p < end && ascii_is_space(*p)) p++;
++			const char *start = p;
++			while (p < end && !ascii_is_space(*p)) p++;
++			if (p == start) break;
++			struct csp_word word = {start, (size_t)(p - start)};
++			if (directive) {
++				form = csp_is(word, "form-action");
++				sandbox = response && csp_is(word, "sandbox");
++				if (!form && !sandbox) break;
++				directive = false;
++			} else if (csp_is(word, form ? "'self'" : "allow-forms")) {
++				allowed = true;
++			}
++		}
++		if (form) html->restrict_forms_to_self = true;
++		if ((form || sandbox) && !allowed) html->block_forms = true;
++		text = end < limit ? end + 1 : limit;
++	}
++}
++
+ /* Continue examining directives after an unsupported one, so a Trusted
+  * Types restriction remains visible even in a second or combined policy. */
+ static void html_read_script_policy(html_content *html)
+@@ -50,6 +81,7 @@
+ 	const char *value;
+ 	while ((value = llcache_handle_get_next_header(html->base.llcache,
+ 			"Content-Security-Policy", &cursor)) != NULL) {
++		html_read_form_policy(html, value, strlen(value), true);
+ 		if (seen) invalid = true;
+ 		seen = true;
+ 		while (*value) {
+--- a/content/handlers/html/dom_event.c
++++ b/content/handlers/html/dom_event.c
+@@ -336,6 +336,8 @@
+ 			dom_string_byte_length(equiv)) == 0) {
+ 		exc = dom_element_get_attribute(n, corestring_dom_content, &content);
+ 		if (exc == DOM_NO_ERR && content != NULL) {
++			html_read_form_policy(c, dom_string_data(content),
++					dom_string_byte_length(content), false);
+ 			c->script_policy_seen = true;
+ 			c->enable_scripting = false;
+ 			if (c->jsthread)
+--- a/content/handlers/html/form.c
++++ b/content/handlers/html/form.c
+@@ -49,6 +49,7 @@
+ #include "content/hlcache.h"
+ #include "css/utils.h"
+ #include "desktop/knockout.h"
++#include "desktop/browser_private.h"
+ #include "desktop/scrollbar.h"
+ #include "desktop/textarea.h"
+ 
+@@ -1188,19 +1189,19 @@
+ /**
+  * Encode controls using application/x-www-form-urlencoded.
+  *
+- * \param[in] form form to which successful controls relate
++ * \param[in] method submission method and encoding
+  * \param[in] control linked list of fetch_multipart_data
+  * \param[out] encoded_out URL-encoded form data
+  * \return NSERROR_OK on success and \a encoded_out updated else appropriate error code
+  */
+ static nserror
+-form_url_encode(struct form *form,
++form_url_encode(form_method method,
+ 		struct fetch_multipart_data *control,
+ 		char **encoded_out)
+ {
+ 	char *name, *value;
+ 	char *s, *s2;
+-	unsigned int len, len1, len_init;
++	size_t len, len1, len_init;
+ 	nserror res;
+ 
+ 	s = malloc(1);
+@@ -1213,13 +1214,20 @@
+ 	len_init = len = 0;
+ 
+ 	for (; control; control = control->next) {
+-		res = url_escape(control->name, true, NULL, &name);
++		/* Bound individual escape buffers and the complete POST before handing
++		 * it to the cache. The native connection allows 64 KiB including headers. */
++		if (method == method_POST_URLENC &&
++				(strlen(control->name) > 65536 || strlen(control->value) > 65536)) {
++			free(s);
++			return NSERROR_BAD_SIZE;
++		}
++		res = url_escape(control->name, true, "*", &name);
+ 		if (res != NSERROR_OK) {
+ 			free(s);
+ 			return res;
+ 		}
+ 
+-		res = url_escape(control->value, true, NULL, &value);
++		res = url_escape(control->value, true, "*", &value);
+ 		if (res != NSERROR_OK) {
+ 			free(name);
+ 			free(s);
+@@ -1230,6 +1238,12 @@
+ 		 *  equals, amphersand and terminator
+ 		 */
+ 		len1 = len + strlen(name) + strlen(value) + 2;
++		if (method == method_POST_URLENC && len1 > 65537) {
++			free(value);
++			free(name);
++			free(s);
++			return NSERROR_BAD_SIZE;
++		}
+ 		s2 = realloc(s, len1 + 1);
+ 		if (s2 == NULL) {
+ 			free(value);
+@@ -2029,9 +2043,27 @@
+ }
+ 
+ 
++/* Read a submitter override, falling back to the current form attribute. */
++static nserror form_submission_attr(struct form *form, struct form_control *submitter,
++		const char *attr, const char *override, dom_string **value)
++{
++	*value = NULL;
++	for (unsigned source = submitter && submitter->node ? 0 : 1; source < 2; source++) {
++		const char *name = source ? attr : override;
++		dom_string *key;
++		if (dom_string_create((const uint8_t *)name, strlen(name), &key) != DOM_NO_ERR)
++			return NSERROR_NOMEM;
++		dom_exception e = dom_element_get_attribute(source ? form->node : submitter->node, key, value);
++		dom_string_unref(key);
++		if (e != DOM_NO_ERR) return NSERROR_DOM;
++		if (*value != NULL) break;
++	}
++	return NSERROR_OK;
++}
++
+ /* private interface described in html/form_internal.h */
+ nserror
+-form_submit(nsurl *page_url,
++form_submit(struct content *page,
+ 	    struct browser_window *target,
+ 	    struct form *form,
+ 	    struct form_control *submit_button)
+@@ -2041,25 +2073,73 @@
+ 	struct fetch_multipart_data *success = NULL; /* gcc is incapable of correctly reasoning about use and generates "maybe used uninitialised" warnings */
+ 	nsurl *action_url;
+ 	nsurl *query_url;
++	nsurl *page_url = content_get_url(page);
++	html_content *html = (html_content *)page;
++	enum browser_window_nav_flags nav_flags = BW_NAVIGATE_HISTORY;
+ 
+ 	assert(form != NULL);
+ 
+-	/* obtain list of controls from DOM */
++	/* Keep the submitting document's form-action scope through redirects. */
++	if (html->block_forms) {
++		browser_window_set_status(target, "Form submission blocked by page policy.");
++		return NSERROR_PERMISSION;
++	}
++	dom_string *value = NULL;
++	form_method method = method_GET;
++	res = form_submission_attr(form, submit_button, "method", "formmethod", &value);
++	if (res != NSERROR_OK) return res;
++	if (value) {
++		if (dom_string_caseless_lwc_isequal(value, corestring_lwc_post)) method = method_POST_URLENC;
++		dom_string_unref(value);
++	}
++	if (method == method_POST_URLENC) {
++		res = form_submission_attr(form, submit_button, "enctype", "formenctype", &value);
++		if (res != NSERROR_OK) return res;
++		if (value) {
++			if (dom_string_caseless_lwc_isequal(value, corestring_lwc_text_plain)) method = method_POST_TEXT;
++			if (dom_string_caseless_lwc_isequal(value, corestring_lwc_multipart_form_data)) method = method_POST_MULTIPART;
++			dom_string_unref(value);
++		}
++	}
++	bool internal = html->bw == target && target->internal_nav &&
++			strncmp(nsurl_access(page_url), "about:", 6) == 0;
++	if (method == method_POST_TEXT || (method == method_POST_MULTIPART && !internal)) {
++		browser_window_set_status(target, "This form's POST encoding is unsupported.");
++		return NSERROR_NOT_IMPLEMENTED;
++	}
++	res = form_submission_attr(form, submit_button, "action", "formaction", &value);
++	if (res != NSERROR_OK) return res;
++	if (value && dom_string_byte_length(value)) {
++		char *action = strndup(dom_string_data(value), dom_string_byte_length(value));
++		res = action ? nsurl_join(html->base_url, action, &action_url) : NSERROR_NOMEM;
++		free(action);
++	} else {
++		action_url = nsurl_ref(page_url);
++	}
++	if (value) dom_string_unref(value);
++	if (res != NSERROR_OK) return res;
++
++	if (html->restrict_forms_to_self && !nsurl_compare(page_url, action_url,
++			NSURL_SCHEME | NSURL_HOST | NSURL_PORT)) {
++		browser_window_set_status(target, "Form destination blocked by page policy.");
++		res = NSERROR_PERMISSION;
++		goto cleanup;
++	}
++	if (html->restrict_forms_to_self)
++		nav_flags |= BW_NAVIGATE_FORM_SELF;
++	if (method == method_POST_URLENC &&
++			nsurl_get_scheme_type(action_url) != NSURL_SCHEME_HTTP &&
++			nsurl_get_scheme_type(action_url) != NSURL_SCHEME_HTTPS) {
++		browser_window_set_status(target, "Form POST requires a web address.");
++		res = NSERROR_BAD_URL;
++		goto cleanup;
++	}
+ 	res = form_dom_to_data(form, submit_button, &success);
+-	if (res != NSERROR_OK) {
+-		return res;
+-	}
+-
+-	/* Decompose action */
+-	res = nsurl_create(form->action, &action_url);
+-	if (res != NSERROR_OK) {
+-		fetch_multipart_data_destroy(success);
+-		return res;
+-	}
+-
+-	switch (form->method) {
++	if (res != NSERROR_OK) goto cleanup;
++
++	switch (method) {
+ 	case method_GET:
+-		res = form_url_encode(form, success, &data);
++		res = form_url_encode(method, success, &data);
+ 		if (res == NSERROR_OK) {
+ 			/* Replace query segment */
+ 			res = nsurl_replace_query(action_url, data, &query_url);
+@@ -2067,7 +2147,7 @@
+ 				res = browser_window_navigate(target,
+ 							      query_url,
+ 							      page_url,
+-							      BW_NAVIGATE_HISTORY,
++							      nav_flags,
+ 							      NULL,
+ 							      NULL,
+ 							      NULL);
+@@ -2079,12 +2159,12 @@
+ 		break;
+ 
+ 	case method_POST_URLENC:
+-		res = form_url_encode(form, success, &data);
++		res = form_url_encode(method, success, &data);
+ 		if (res == NSERROR_OK) {
+ 			res = browser_window_navigate(target,
+ 						      action_url,
+ 						      page_url,
+-						      BW_NAVIGATE_HISTORY,
++						      nav_flags,
+ 						      data,
+ 						      NULL,
+ 						      NULL);
+@@ -2093,17 +2173,20 @@
+ 		break;
+ 
+ 	case method_POST_MULTIPART:
+-		res = browser_window_navigate(target,
+-					      action_url,
+-					      page_url,
+-					      BW_NAVIGATE_HISTORY,
+-					      NULL,
+-					      success,
+-					      NULL);
+-
++		/* The core's generated error and authentication pages post their
++		 * own controls back to themselves entirely inside the browser. */
++		res = nsurl_compare(action_url, page_url, NSURL_COMPLETE) ?
++			browser_window_navigate(target, action_url, page_url, nav_flags, NULL, success, NULL) :
++			NSERROR_PERMISSION;
+ 		break;
+-	}
+-
++	case method_POST_TEXT:
++		res = NSERROR_NOT_IMPLEMENTED;
++		break;
++	}
++
++cleanup:
++	if (res == NSERROR_BAD_SIZE)
++		browser_window_set_status(target, "Form request exceeds 64 KiB.");
+ 	nsurl_unref(action_url);
+ 	fetch_multipart_data_destroy(success);
+ 
+--- a/content/handlers/html/form_internal.h
++++ b/content/handlers/html/form_internal.h
+@@ -122,6 +122,7 @@
+ typedef enum {
+ 	method_GET,		/**< GET, always url encoded. */
+ 	method_POST_URLENC,	/**< POST, url encoded. */
++	method_POST_TEXT,	/**< POST, text/plain. */
+ 	method_POST_MULTIPART	/**< POST, multipart/form-data. */
+ } form_method;
+ 
+@@ -329,12 +330,12 @@
+ /**
+  * navigate browser window based on form submission.
+  *
+- * \param page_url content url
++ * \param page submitting document
+  * \param target The browsing context in which the navigation will occour.
+  * \param form The form to submit.
+  * \param submit_button The control used to submit the form.
+  */
+-nserror form_submit(struct nsurl *page_url, struct browser_window *target,
++nserror form_submit(struct content *page, struct browser_window *target,
+ 		struct form *form, struct form_control *submit_button);
+ 
+ 
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -1408,7 +1408,7 @@
+ 	 */
+ 	switch (mas.result.action) {
+ 	case ACTION_SUBMIT:
+-		res = form_submit(content_get_url(c),
++		res = form_submit(c,
+ 				  browser_window_find_target(bw,
+ 							     mas.gadget.target,
+ 							     mouse),
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -135,6 +135,7 @@
+ 	bool script_policy_seen;
+ 	enum html_script_policy header_script_policy;
+ 	bool restrict_base_to_self, restrict_objects;
++	bool restrict_forms_to_self, block_forms;
+ 	char script_nonce[129];
+ 
+ 	/* Title element node */
+@@ -376,5 +377,6 @@
+ extern struct dom_string *html_dom_string_text_javascript;
+ extern struct dom_string *html_dom_string_type;
+ extern struct dom_string *html_dom_string_src;
++void html_read_form_policy(html_content *html, const char *text, size_t length, bool response);
+ 
+ #endif
+--- a/content/llcache.c
++++ b/content/llcache.c
+@@ -2277,6 +2277,16 @@
+ 	}
+ 	nsurl_unref(url);
+ 
++	if ((object->fetch.flags & LLCACHE_RETRIEVE_FORM_SELF) &&
++			(!object->fetch.referer || !nsurl_compare(object->fetch.referer, hsts_url,
++					NSURL_SCHEME | NSURL_HOST | NSURL_PORT))) {
++		nsurl_unref(hsts_url);
++		event.type = LLCACHE_EVENT_ERROR;
++		event.data.error.code = NSERROR_PERMISSION;
++		event.data.error.msg = "Form redirect blocked by page policy.";
++		return llcache_send_event_to_users(object, &event);
++	}
++
+ 	/* Inform users of redirect */
+ 	event.type = LLCACHE_EVENT_REDIRECT;
+ 	event.data.redirect.from = object->url;
+@@ -2326,8 +2336,8 @@
+ 	if (http_code == 301 || http_code == 302 || http_code == 303) {
+ 		/* 301, 302, 303 redirects are all unconditional GET requests */
+ 		post = NULL;
+-	} else if (http_code != 307 || post != NULL) {
+-		/** \todo 300, 305, 307 with POST */
++	} else if (http_code != 307 && http_code != 308) {
++		/* A 307 or 308 preserves the original method and body. */
+ 		nsurl_unref(hsts_url);
+ 		return NSERROR_OK;
+ 	}
+--- a/content/llcache.h
++++ b/content/llcache.h
+@@ -60,7 +60,9 @@
+ 	/**< No error pages */
+ 	LLCACHE_RETRIEVE_NO_ERROR_PAGES = (1 << 2),
+ 	/**< Stream data (implies that object is not cacheable) */
+-	LLCACHE_RETRIEVE_STREAM_DATA    = (1 << 3)
++	LLCACHE_RETRIEVE_STREAM_DATA    = (1 << 3),
++	/** Keep form redirects on the original submitting origin. */
++	LLCACHE_RETRIEVE_FORM_SELF      = (1 << 4)
+ };
+ 
+ /** Low-level cache event types */
+--- a/desktop/browser_window.c
++++ b/desktop/browser_window.c
+@@ -3361,6 +3361,8 @@
+ 	}
+ 
+ 	/* Set up retrieval parameters */
++	if (flags & BW_NAVIGATE_FORM_SELF)
++		fetch_flags |= LLCACHE_RETRIEVE_FORM_SELF;
+ 	if (!(flags & BW_NAVIGATE_UNVERIFIABLE)) {
+ 		fetch_flags |= LLCACHE_RETRIEVE_VERIFIABLE;
+ 	}
+@@ -3527,6 +3529,8 @@
+ 	bw->loading_cert_chain = NULL;
+ 
+ 	/* Set up retrieval parameters */
++	if (params->flags & BW_NAVIGATE_FORM_SELF)
++		fetch_flags |= LLCACHE_RETRIEVE_FORM_SELF;
+ 	if (!(params->flags & BW_NAVIGATE_UNVERIFIABLE)) {
+ 		fetch_flags |= LLCACHE_RETRIEVE_VERIFIABLE;
+ 	}
+--- a/include/netsurf/browser_window.h
++++ b/include/netsurf/browser_window.h
+@@ -144,7 +144,10 @@
+ 	BW_NAVIGATE_NO_TERMINAL_HISTORY_UPDATE = (1 << 3),
+ 
+ 	/** Internal navigation (set only by core features using such) */
+-	BW_NAVIGATE_INTERNAL            = (1 << 4)
++	BW_NAVIGATE_INTERNAL            = (1 << 4),
++
++	/** Keep redirects under the submitting document's form-action 'self'. */
++	BW_NAVIGATE_FORM_SELF           = (1 << 5)
+ };
+ 
+ /**

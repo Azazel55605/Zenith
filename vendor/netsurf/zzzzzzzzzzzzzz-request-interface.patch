@@ -1,0 +1,142 @@
+--- a/content/handlers/javascript/duktape/polyfill.js
++++ b/content/handlers/javascript/duktape/polyfill.js
+@@ -260,38 +260,108 @@
+       entry.resolve(response(status,url,redirected,bytes,fields,reason,false,cors));
+     } catch(e) { entry.reject(e); }
+   });
++  // The URL and payload used by the transport always come from the request's
++  // private record. Page code may override the public accessors on an instance.
++  var requests;
++  function requestRecord(object) {
++    var record = requests && requests.get(object);
++    if (!record) throw TypeError("Expected a Request");
++    return record;
++  }
++  function requestOption(init, previous, key, fallback) {
++    return init[key] !== undefined ? init[key] : previous ? previous[key] : fallback;
++  }
++  function enumOption(value, choices) {
++    value = String(value);
++    if (choices.indexOf(value) < 0) throw TypeError("Invalid Request option");
++    return value;
++  }
++  function copyRequestBytes(bytes) {
++    return new Uint8Array(new Uint8Array(bytes)).buffer;
++  }
++  function Request(input, init) {
++    if (!(this instanceof Request) || !arguments.length) throw TypeError("Request requires a URL or Request");
++    if (!requests) requests = new g.WeakMap();
++    var old = (typeof input === "object" && input !== null) ? requests.get(input) : null;
++    init = init || {};
++    var addr = new g.URL(old ? old.url : String(input), document.baseURI);
++    if (addr.username || addr.password) throw TypeError("Credentials in a request URL");
++    var method = String(requestOption(init,old,"method","GET")).toUpperCase();
++    if (!/^[!#$%&'*+.^_`|~A-Za-z0-9-]+$/.test(method) || /^(CONNECT|TRACE|TRACK)$/.test(method))
++      throw TypeError("Invalid request method");
++    var r = {
++      url:addr.href, method:method, headers:new Headers(requestOption(init,old,"headers",undefined)),
++      credentials:enumOption(requestOption(init,old,"credentials","same-origin"),["same-origin","include","omit"]),
++      mode:enumOption(requestOption(init,old,"mode","cors"),["same-origin","cors","no-cors"]),
++      redirect:enumOption(requestOption(init,old,"redirect","follow"),["follow","error","manual"]),
++      referrerPolicy:enumOption(requestOption(init,old,"referrerPolicy",""),["","no-referrer","no-referrer-when-downgrade",
++        "same-origin","origin","strict-origin","origin-when-cross-origin","strict-origin-when-cross-origin","unsafe-url"]),
++      integrity:String(requestOption(init,old,"integrity","")),
++      signal:requestOption(init,old,"signal",null), bytes:null, bodyUsed:false
++    };
++    r.signal = r.signal == null ? new AbortController().signal : g.AbortSignal.any([r.signal]);
++    var source = init.body, inherited = source == null && old && old.bytes !== null;
++    if ((source != null || inherited) && (method === "HEAD" || method === "GET"))
++      throw TypeError("Request method forbids a body");
++    if (inherited) {
++      if (old.bodyUsed) throw TypeError("Request body already used");
++      r.bytes = old.bytes;
++      old.bodyUsed = true;
++    } else if (source != null) {
++      if (source instanceof ArrayBuffer) r.bytes = copyRequestBytes(source);
++      else if (ArrayBuffer.isView(source))
++        r.bytes = new Uint8Array(new Uint8Array(source.buffer,source.byteOffset,source.byteLength)).buffer;
++      else {
++        var params = source instanceof g.URLSearchParams;
++        if (typeof source !== "string" && !params) throw TypeError("Unsupported request body");
++        r.bytes = binding[4](String(source));
++        if (!r.headers.has("content-type")) r.headers.set("content-type",params ?
++            "application/x-www-form-urlencoded;charset=UTF-8" : "text/plain;charset=UTF-8");
++      }
++    }
++    requests.set(this,r);
++  }
++  ["url","method","headers","credentials","mode","redirect","referrerPolicy","integrity","signal","bodyUsed"].forEach(function(key) {
++    Object.defineProperty(Request.prototype,key,{configurable:true,enumerable:true,get:function(){return requestRecord(this)[key];}});
++  });
++  Request.prototype.clone = function(){
++    var src = requestRecord(this);
++    if (src.bodyUsed) throw TypeError("Request body already used");
++    var target = Object.create(Request.prototype), copy = {};
++    Object.keys(src).forEach(function(key){copy[key]=src[key];});
++    copy.headers = new Headers(src.headers);
++    copy.signal = g.AbortSignal.any([src.signal]);
++    // Internal bytes are immutable. arrayBuffer() hands its caller a copy.
++    requests.set(target,copy);
++    return target;
++  };
++  function readRequest(input, convert) {
++    try {
++      var r = requestRecord(input);
++      if (r.bodyUsed) throw TypeError("Request body already used");
++      if (r.bytes !== null) r.bodyUsed = true;
++      return P.resolve(convert(r.bytes === null ? new ArrayBuffer(0) : r.bytes));
++    } catch(e) { return P.reject(e); }
++  }
++  Request.prototype.arrayBuffer = function(){return readRequest(this,copyRequestBytes);};
++  Request.prototype.text = function(){return readRequest(this,binding[3]);};
++  Request.prototype.json = function(){return readRequest(this,function(bytes){return JSON.parse(binding[3](bytes));});};
+   function fetch(input, init) {
+     return new P(function(resolve,reject) {
+-      init=init || {};
+-      var method=String(init.method || "GET").toUpperCase(), body=init.body, h=new Headers(init.headers);
+-      var url=String(input), signal=init.signal, redirect=init.redirect || "follow";
+-      if (init.integrity || (init.mode && init.mode!=="same-origin" && init.mode!=="cors") ||
+-          (init.credentials && init.credentials!=="omit" && init.credentials!=="same-origin" && init.credentials!=="include") ||
+-          (redirect!=="follow" && redirect!=="error"))
++      var request = new Request(input,init), r = requestRecord(request);
++      var method = r.method, body = r.bytes, h = r.headers, url = r.url, signal = r.signal, redirect = r.redirect;
++      if (r.integrity || r.mode==="no-cors" || redirect==="manual")
+         throw TypeError("Unsupported fetch policy");
+-      if (signal && signal.aborted) throw signal.reason === undefined ? abortError() : signal.reason;
+-      if (signal && (typeof signal.addEventListener!=="function" || typeof signal.removeEventListener!=="function"))
+-        throw TypeError("Invalid fetch signal");
+-      if (method==="GET" && body==null) body=null;
+-      else if (method==="POST") {
+-        if (body instanceof g.URLSearchParams) {
+-          body = String(body);
+-          if (!h.has("content-type")) h.set("content-type","application/x-www-form-urlencoded;charset=UTF-8");
+-        }
+-        if (body==null) body="";
+-        if (typeof body==="string") {
+-          if (!h.has("content-type")) h.set("content-type","text/plain;charset=UTF-8");
+-        } else if (body instanceof ArrayBuffer) body=new Uint8Array(body);
+-        else if (ArrayBuffer.isView(body)) body=new Uint8Array(body.buffer,body.byteOffset,body.byteLength);
+-        else throw TypeError("Unsupported POST body");
+-      } else throw TypeError("Fetch supports GET and POST");
++      if (signal.aborted) throw signal.reason === undefined ? abortError() : signal.reason;
++      if (method!=="GET" && method!=="POST") throw TypeError("Fetch supports GET and POST");
++      if (method==="POST" && body===null) body=new ArrayBuffer(0);
+       var fields=[];
+       h.forEach(function(v,k) {
+         if (k!=="accept") fields.push((k==="content-type" ? "Content-Type" : k)+": "+v);
+       });
+-      var permit=init.mode!=="same-origin" && init.credentials!=="include" && !fields.length;
++      var permit=r.mode!=="same-origin" && r.credentials!=="include" && !fields.length;
+       var id=binding[0](url,body,h.get("accept")===null?"*/*":h.get("accept"),redirect==="follow",
+-                        permit,init.credentials!=="omit",fields);
++                        permit,r.credentials!=="omit",fields);
+       function cancel(){
+         if (!pending[id]) return;
+         delete pending[id]; binding[1](id); cleanup();
+@@ -305,5 +375,5 @@
+       }
+     });
+   }
+-  g.Headers=Headers; g.Response=Response; g.AbortController=AbortController; g.fetch=fetch;
++  g.Headers=Headers; g.Request=Request; g.Response=Response; g.AbortController=AbortController; g.fetch=fetch;
+ })(window, window.__nebulaFetchBinding);

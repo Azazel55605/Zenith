@@ -1,0 +1,338 @@
+--- a/content/handlers/javascript/duktape/duktape.c
++++ b/content/handlers/javascript/duktape/duktape.c
+@@ -3724,7 +3724,7 @@
+ #define DUK_OP_GETPROPC_CR       209
+ #define DUK_OP_GETPROPC_RC       210
+ #define DUK_OP_GETPROPC_CC       211
+-#define DUK_OP_UNUSED212         212
++#define DUK_OP_CLOSURE_ARROW         212
+ #define DUK_OP_UNUSED213         213
+ #define DUK_OP_UNUSED214         214
+ #define DUK_OP_UNUSED215         215
+@@ -3971,7 +3971,9 @@
+ #define DUK_TOK_STRING 100
+ #define DUK_TOK_REGEXP 101
+ 
+-#define DUK_TOK_MAXVAL 101 /* inclusive */
++#define DUK_TOK_ARROW 102
++
++#define DUK_TOK_MAXVAL 102 /* inclusive */
+ 
+ #define DUK_TOK_INVALID DUK_SMALL_UINT_MAX
+ 
+@@ -4413,6 +4415,7 @@
+ 	duk_uint8_t is_global; /* is global code */
+ 	duk_uint8_t is_namebinding; /* needs a name binding */
+ 	duk_uint8_t is_constructable; /* result is constructable */
++	duk_uint8_t is_arrow;
+ 	duk_uint8_t is_setget; /* is a setter/getter */
+ 	duk_uint8_t is_strict; /* function is strict */
+ 	duk_uint8_t is_notail; /* function must not be tail called */
+@@ -7670,6 +7673,7 @@
+ struct duk_hcompfunc {
+ 	/* shared object part */
+ 	duk_hobject obj;
++	duk_uint8_t lexical_receiver, needs_outer_arguments;
+ 
+ 	/*
+ 	 *  Pointers to function data area for faster access.  Function
+@@ -56599,6 +56603,7 @@
+ 	duk_hcompfunc *res;
+ 
+ 	res = (duk_hcompfunc *) duk__hobject_alloc_init(thr, hobject_flags, sizeof(duk_hcompfunc));
++	res->lexical_receiver = res->needs_outer_arguments = 0;
+ #if defined(DUK_USE_EXPLICIT_NULL_INIT)
+ #if defined(DUK_USE_HEAPPTR16)
+ 	/* NULL pointer is required to encode to zero, so memset is enough. */
+@@ -68176,6 +68181,12 @@
+ 		func = duk__resolve_target_func_and_this_binding(thr, idx_func, &call_flags);
+ 	}
+ 	DUK_ASSERT(duk_get_top(thr) - idx_func >= 2); /* at least func and this present */
++	if (func && DUK_HOBJECT_IS_COMPFUNC(func) && ((duk_hcompfunc *)func)->lexical_receiver) {
++		/* Set the actual activation receiver, including for a direct eval
++		 * or another arrow constructed within this activation. */
++		duk_get_prop_string(thr, idx_func, DUK_HIDDEN_SYMBOL("ArrowReceiver"));
++		duk_replace(thr, idx_func + 1);
++	}
+ 
+ 	DUK_ASSERT(func == NULL || !DUK_HOBJECT_HAS_BOUNDFUNC(func));
+ 	DUK_ASSERT(func == NULL || (DUK_HOBJECT_IS_COMPFUNC(func) || DUK_HOBJECT_IS_NATFUNC(func)));
+@@ -69325,6 +69336,7 @@
+ #define DUK__FUNC_FLAG_GETSET         (1 << 1) /* Parsing an object literal getter/setter. */
+ #define DUK__FUNC_FLAG_METDEF         (1 << 2) /* Parsing an object literal method definition shorthand. */
+ #define DUK__FUNC_FLAG_PUSHNAME_PASS1 (1 << 3) /* Push function name when creating template (first pass only). */
++#define DUK__FUNC_FLAG_ARROW (1 << 5)
+ #define DUK__FUNC_FLAG_USE_PREVTOKEN  (1 << 4) /* Use prev_token to start function parsing (workaround for object literal). */
+ 
+ /*
+@@ -69477,6 +69489,7 @@
+ 	DUK__MK_LBP_FLAGS(DUK__BP_INVALID, DUK__TOKEN_LBP_FLAG_NO_REGEXP), /* DUK_TOK_NUMBER */
+ 	DUK__MK_LBP_FLAGS(DUK__BP_INVALID, DUK__TOKEN_LBP_FLAG_NO_REGEXP), /* DUK_TOK_STRING */
+ 	DUK__MK_LBP_FLAGS(DUK__BP_INVALID, DUK__TOKEN_LBP_FLAG_NO_REGEXP), /* DUK_TOK_REGEXP */
++	DUK__MK_LBP(DUK__BP_INVALID), /* DUK_TOK_ARROW */
+ };
+ 
+ /*
+@@ -69764,6 +69777,8 @@
+ 
+ 	h_res = duk_push_hcompfunc(thr);
+ 	DUK_ASSERT(h_res != NULL);
++	h_res->needs_outer_arguments = func->is_arrow && !func->is_arguments_shadowed &&
++		(func->id_access_arguments || func->may_direct_eval);
+ 	DUK_ASSERT(DUK_HOBJECT_GET_PROTOTYPE(thr->heap, (duk_hobject *) h_res) == thr->builtins[DUK_BIDX_FUNCTION_PROTOTYPE]);
+ 	DUK_HOBJECT_SET_PROTOTYPE_UPDREF(thr, (duk_hobject *) h_res, NULL); /* Function templates are "bare objects". */
+ 
+@@ -69771,7 +69786,7 @@
+ 		DUK_DDD(DUK_DDDPRINT("function -> set NEWENV"));
+ 		DUK_HOBJECT_SET_NEWENV((duk_hobject *) h_res);
+ 
+-		if (!func->is_arguments_shadowed) {
++		if (!func->is_arguments_shadowed && !func->is_arrow) {
+ 			/* arguments object would be accessible; note that shadowing
+ 			 * bindings are arguments or function declarations, neither
+ 			 * of which are deletable, so this is safe.
+@@ -73954,6 +73969,35 @@
+ #define DUK__EXPR_FLAG_REQUIRE_INIT (1 << 10) /* require initializer for var/const */
+ 
+ /* main expression parser function */
++/* The opening parenthesis has been consumed. Probe only identifier
++ * parameter lists with the actual lexer, preserving both lookahead values
++ * and treating comments/line terminators exactly like the main parser. */
++DUK_LOCAL duk_bool_t duk__paren_arrow(duk_compiler_ctx *c) {
++	duk_lexer_ctx look = c->lex;
++	duk_token tok = c->curr_token;
++	duk_hthread *thr = c->thr;
++	duk_bool_t result = 0;
++	if (tok.t != DUK_TOK_IDENTIFIER && tok.t != DUK_TOK_RPAREN) return 0;
++#if defined(DUK_USE_LEXER_SLIDING_WINDOW)
++	look.window = look.buffer + (c->lex.window - c->lex.buffer);
++#endif
++	look.slot1_idx = duk_get_top(thr);
++	look.slot2_idx = look.slot1_idx + 1;
++	duk_push_undefined(thr);
++	duk_push_undefined(thr);
++	while (tok.t == DUK_TOK_IDENTIFIER) {
++		duk_lexer_parse_js_input_element(&look, &tok, c->curr_func.is_strict, 0);
++		if (tok.t != DUK_TOK_COMMA) break;
++		duk_lexer_parse_js_input_element(&look, &tok, c->curr_func.is_strict, 0);
++	}
++	if (tok.t == DUK_TOK_RPAREN) {
++		duk_lexer_parse_js_input_element(&look, &tok, c->curr_func.is_strict, 0);
++		result = tok.t == DUK_TOK_ARROW && !tok.lineterm;
++	}
++	duk_pop_2(thr);
++	return result;
++}
++
+ DUK_LOCAL void duk__expr(duk_compiler_ctx *comp_ctx, duk_ivalue *res, duk_small_uint_t rbp_flags) {
+ 	duk_hthread *thr = comp_ctx->thr;
+ 	duk_ivalue tmp_alloc; /* 'res' is used for "left", and 'tmp' for "right" */
+@@ -74001,7 +74045,22 @@
+ 	}
+ 
+ 	duk__advance(comp_ctx);
+-	duk__expr_nud(comp_ctx, res); /* reuse 'res' as 'left' */
++	if ((comp_ctx->prev_token.t == DUK_TOK_IDENTIFIER && comp_ctx->curr_token.t == DUK_TOK_ARROW && !comp_ctx->curr_token.lineterm) ||
++	    (comp_ctx->prev_token.t == DUK_TOK_LPAREN && duk__paren_arrow(comp_ctx))) {
++		if (rbp >= DUK__BP_ASSIGNMENT) DUK_ERROR_SYNTAX(thr, DUK_STR_PARSE_ERROR);
++		duk_regconst_t reg = DUK__ALLOCTEMP(comp_ctx);
++		duk_int_t fnum = duk__parse_func_like_fnum(comp_ctx, DUK__FUNC_FLAG_ARROW);
++		/* Inner arrows may access the nearest ordinary arguments binding. */
++		duk_get_prop_index(thr, comp_ctx->curr_func.funcs_idx, (duk_uarridx_t)(fnum * 3));
++		if (duk_known_hcompfunc(thr, -1)->needs_outer_arguments) comp_ctx->curr_func.id_access_arguments = 1;
++		duk_pop(thr);
++		comp_ctx->curr_func.nud_count++;
++		duk__emit_a_bc(comp_ctx, DUK_OP_CLOSURE_ARROW, reg, (duk_regconst_t) fnum);
++		duk__ivalue_regconst(res, reg);
++		if (comp_ctx->curr_token.t != DUK_TOK_COMMA) goto cleanup;
++	} else {
++		duk__expr_nud(comp_ctx, res); /* reuse 'res' as 'left' */
++	}
+ 	while (rbp < duk__expr_lbp(comp_ctx)) {
+ 		duk__advance(comp_ctx);
+ 		duk__expr_led(comp_ctx, res, tmp);
+@@ -76050,16 +76109,15 @@
+ 		duk_get_prop_index(thr, comp_ctx->curr_func.argnames_idx, i);
+ 		h_name = duk_known_hstring(thr, -1);
+ 
++		if (comp_ctx->curr_func.is_arrow || comp_ctx->curr_func.is_strict) {
++			duk_dup_top(thr);
++			if (duk_has_prop(thr, comp_ctx->curr_func.varmap_idx)) goto error_argname;
++		}
+ 		if (comp_ctx->curr_func.is_strict) {
+ 			if (duk__hstring_is_eval_or_arguments(comp_ctx, h_name)) {
+ 				DUK_DDD(DUK_DDDPRINT("arg named 'eval' or 'arguments' in strict mode -> SyntaxError"));
+ 				goto error_argname;
+ 			}
+-			duk_dup_top(thr);
+-			if (duk_has_prop(thr, comp_ctx->curr_func.varmap_idx)) {
+-				DUK_DDD(DUK_DDDPRINT("duplicate arg name in strict mode -> SyntaxError"));
+-				goto error_argname;
+-			}
+ 
+ 			/* Ensure argument name is not a reserved word in current
+ 			 * (final) strictness.  Formal argument parsing may not
+@@ -76322,6 +76380,24 @@
+  *  token (EOF or closing brace).
+  */
+ 
++DUK_LOCAL void duk__parse_arrow_body(duk_compiler_ctx *comp_ctx) {
++	if (comp_ctx->curr_token.t == DUK_TOK_LCURLY) {
++		duk__advance(comp_ctx);
++		duk__parse_stmts(comp_ctx, 1, 0, 0);
++	} else {
++		duk_hthread *thr = comp_ctx->thr;
++		duk_ivalue result;
++		duk_memzero(&result, sizeof(result));
++		result.x1.valstack_idx = duk_get_top(thr);
++		result.x2.valstack_idx = result.x1.valstack_idx + 1;
++		duk_push_undefined(thr);
++		duk_push_undefined(thr);
++		duk_regconst_t reg = duk__exprtop_toreg(comp_ctx, &result, DUK__BP_COMMA);
++		duk__emit_bc(comp_ctx, DUK_OP_RETREG, reg);
++		duk_pop_2(thr);
++	}
++}
++
+ DUK_LOCAL void duk__parse_func_body(duk_compiler_ctx *comp_ctx,
+                                     duk_bool_t expect_eof,
+                                     duk_bool_t implicit_return_value,
+@@ -76405,7 +76481,7 @@
+ 		/* Eating a left curly; regexp mode is allowed by left curly
+ 		 * based on duk__token_lbp[] automatically.
+ 		 */
+-		DUK_ASSERT(expect_token == DUK_TOK_LCURLY);
++		DUK_ASSERT(expect_token == DUK_TOK_LCURLY || expect_token == DUK_TOK_ARROW);
+ 		duk__update_lineinfo_currtoken(comp_ctx);
+ 		duk__advance_expect(comp_ctx, expect_token);
+ 	} else {
+@@ -76417,7 +76493,8 @@
+ 	}
+ 
+ 	DUK_DDD(DUK_DDDPRINT("begin 1st pass"));
+-	duk__parse_stmts(comp_ctx,
++	if (func->is_arrow) duk__parse_arrow_body(comp_ctx);
++	else duk__parse_stmts(comp_ctx,
+ 	                 1, /* allow source elements */
+ 	                 expect_eof, /* expect EOF instead of } */
+ 	                 regexp_after); /* regexp after */
+@@ -76522,7 +76599,8 @@
+ 		}
+ 
+ 		DUK_DDD(DUK_DDDPRINT("begin 2nd pass"));
+-		duk__parse_stmts(comp_ctx,
++		if (func->is_arrow) duk__parse_arrow_body(comp_ctx);
++	else duk__parse_stmts(comp_ctx,
+ 		                 1, /* allow source elements */
+ 		                 expect_eof, /* expect EOF instead of } */
+ 		                 regexp_after); /* regexp after */
+@@ -76618,6 +76696,7 @@
+ 			first = 0;
+ 		} else {
+ 			duk__advance_expect(comp_ctx, DUK_TOK_COMMA);
++			if (comp_ctx->curr_func.is_arrow && comp_ctx->curr_token.t == DUK_TOK_RPAREN) break;
+ 		}
+ 
+ 		/* Note: when parsing a formal list in non-strict context, e.g.
+@@ -76687,6 +76766,22 @@
+ 		tok = &comp_ctx->curr_token;
+ 	}
+ 
++	if (flags & DUK__FUNC_FLAG_ARROW) {
++		if (comp_ctx->prev_token.t == DUK_TOK_IDENTIFIER) {
++			duk_push_hstring(thr, comp_ctx->prev_token.str1);
++			duk_put_prop_index(thr, comp_ctx->curr_func.argnames_idx, 0);
++		} else {
++			duk__parse_func_formals(comp_ctx);
++			duk__advance_expect(comp_ctx, DUK_TOK_RPAREN);
++		}
++		if (comp_ctx->curr_token.lineterm) DUK_ERROR_SYNTAX(thr, DUK_STR_PARSE_ERROR);
++		/* Leave the body introducer current so both compilation passes
++		 * restart with identical lexical and regexp context. */
++		if (comp_ctx->curr_token.t != DUK_TOK_ARROW) DUK_ERROR_SYNTAX(thr, DUK_STR_PARSE_ERROR);
++		duk__parse_func_body(comp_ctx, 0, 0, 0, DUK_TOK_ARROW);
++		duk__convert_to_func_template(comp_ctx);
++		return;
++	}
+ 	if (flags & DUK__FUNC_FLAG_GETSET) {
+ 		/* PropertyName -> IdentifierName | StringLiteral | NumericLiteral */
+ 		if (tok->t_nores == DUK_TOK_IDENTIFIER || tok->t == DUK_TOK_STRING) {
+@@ -76810,7 +76905,8 @@
+ 		if (flags & DUK__FUNC_FLAG_DECL) {
+ 			comp_ctx->curr_func.allow_regexp_in_adv = 1;
+ 		}
+-		duk__advance_expect(comp_ctx, DUK_TOK_RCURLY);
++		if (flags & DUK__FUNC_FLAG_ARROW) duk__advance(comp_ctx);
++		else duk__advance_expect(comp_ctx, DUK_TOK_RCURLY);
+ 
+ 		return fnum;
+ 	}
+@@ -76842,12 +76938,13 @@
+ 	comp_ctx->curr_func.is_function = 1;
+ 	DUK_ASSERT(comp_ctx->curr_func.is_eval == 0);
+ 	DUK_ASSERT(comp_ctx->curr_func.is_global == 0);
++	comp_ctx->curr_func.is_arrow = ((flags & DUK__FUNC_FLAG_ARROW) != 0);
+ 	comp_ctx->curr_func.is_setget = ((flags & DUK__FUNC_FLAG_GETSET) != 0);
+ 	comp_ctx->curr_func.is_namebinding =
+-	    !(flags & (DUK__FUNC_FLAG_GETSET | DUK__FUNC_FLAG_METDEF |
++	    !(flags & (DUK__FUNC_FLAG_ARROW | DUK__FUNC_FLAG_GETSET | DUK__FUNC_FLAG_METDEF |
+ 	               DUK__FUNC_FLAG_DECL)); /* no name binding for: declarations, objlit getset, objlit method def */
+ 	comp_ctx->curr_func.is_constructable =
+-	    !(flags & (DUK__FUNC_FLAG_GETSET | DUK__FUNC_FLAG_METDEF)); /* not constructable: objlit getset, objlit method def */
++	    !(flags & (DUK__FUNC_FLAG_ARROW | DUK__FUNC_FLAG_GETSET | DUK__FUNC_FLAG_METDEF)); /* not constructable: objlit getset, objlit method def */
+ 
+ 	/*
+ 	 *  Parse inner function
+@@ -76862,7 +76959,7 @@
+ 	DUK_DDD(DUK_DDDPRINT("after func: prev_tok.start_offset=%ld, curr_tok.start_offset=%ld",
+ 	                     (long) comp_ctx->prev_token.start_offset,
+ 	                     (long) comp_ctx->curr_token.start_offset));
+-	DUK_ASSERT(comp_ctx->lex.input[comp_ctx->prev_token.start_offset] == (duk_uint8_t) DUK_ASC_RCURLY);
++	DUK_ASSERT((flags & DUK__FUNC_FLAG_ARROW) || comp_ctx->lex.input[comp_ctx->prev_token.start_offset] == (duk_uint8_t) DUK_ASC_RCURLY);
+ 
+ 	/* XXX: append primitive */
+ 	DUK_ASSERT(duk_get_length(thr, old_func.funcs_idx) == (duk_size_t) (old_func.fnum_next * 3));
+@@ -81626,6 +81723,7 @@
+ 			break;
+ 		}
+ 
++		case DUK_OP_CLOSURE_ARROW:
+ 		case DUK_OP_CLOSURE: {
+ 			duk_activation *act;
+ 			duk_hcompfunc *fun_act;
+@@ -81665,7 +81763,15 @@
+ 			 * new variable declaration environment, so only lex_env
+ 			 * matters here.
+ 			 */
+-			duk_js_push_closure(thr, (duk_hcompfunc *) fun_temp, act->var_env, act->lex_env, 1 /*add_auto_proto*/);
++			duk_bool_t arrow = DUK_DEC_OP(ins) == DUK_OP_CLOSURE_ARROW;
++			duk_js_push_closure(thr, (duk_hcompfunc *) fun_temp, act->var_env, act->lex_env, !arrow);
++			if (arrow) {
++				/* The receiver is fixed at definition even after the outer
++				 * activation returns. Nested arrows inherit that same value. */
++				((duk_hcompfunc *)duk_known_hobject(thr, -1))->lexical_receiver = 1;
++				duk_push_this(thr);
++				duk_put_prop_string(thr, -2, DUK_HIDDEN_SYMBOL("ArrowReceiver"));
++			}
+ 			DUK__REPLACE_TOP_A_BREAK();
+ 		}
+ 
+@@ -82350,7 +82456,6 @@
+ 		case DUK_OP_GETPROPC_CC:
+ #endif
+ 		case DUK_OP_UNUSED207:
+-		case DUK_OP_UNUSED212:
+ 		case DUK_OP_UNUSED213:
+ 		case DUK_OP_UNUSED214:
+ 		case DUK_OP_UNUSED215:
+@@ -87085,7 +87190,9 @@
+ 		}
+ 		break;
+ 	case DUK_ASC_EQUALS: /* '=' */
+-		if (DUK__L1() == DUK_ASC_EQUALS && DUK__L2() == DUK_ASC_EQUALS) {
++		if (DUK__L1() == DUK_ASC_RANGLE) {
++			advtok = DUK__ADVTOK(2, DUK_TOK_ARROW);
++		} else if (DUK__L1() == DUK_ASC_EQUALS && DUK__L2() == DUK_ASC_EQUALS) {
+ 			advtok = DUK__ADVTOK(3, DUK_TOK_SEQ);
+ 		} else if (DUK__L1() == DUK_ASC_EQUALS) {
+ 			advtok = DUK__ADVTOK(2, DUK_TOK_EQ);

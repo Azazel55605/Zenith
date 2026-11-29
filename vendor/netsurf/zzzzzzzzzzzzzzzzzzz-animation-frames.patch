@@ -1,0 +1,272 @@
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -25,6 +25,7 @@
+  */
+ 
+ #include <stdint.h>
++#include <time.h>
+ #include <nsutils/time.h>
+ 
+ #include "netsurf/inttypes.h"
+@@ -92,11 +93,17 @@
+ /**
+  * dukky javascript thread
+  */
++enum { FRAME_CAPACITY = 256 };
++#define FRAME_QUEUE MAGIC(WindowAnimationFrames)
++
+ struct jsthread {
+ 	bool pending_destroy; /**< Whether this thread is pending destruction */
+ 	unsigned int in_use; /**< The number of times this thread is in use */
+ 	unsigned compile_errors, runtime_errors;
+ 	unsigned job_head, job_count;
++	uint32_t frame_handles[FRAME_CAPACITY], next_frame_handle;
++	unsigned frame_count;
++	double last_frame_ms;
+ 	dom_document *document;
+ 	dom_node *window_target;
+ 	dom_event *window_load;
+@@ -955,6 +962,67 @@
+ static jsheap *dukky_begin_budget(duk_context *ctx);
+ static void dukky_continue_jobs(void *pw);
+ 
++/* performance.now() and animation frames share the navigation time origin. Limit
++ * precision to a tenth of a millisecond; Zenith currently supplies whole ms. */
++double dukky_monotonic_ms(void)
++{
++	struct timespec ts;
++	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
++		return (double)ts.tv_sec * 1000.0 + (double)(ts.tv_nsec / 100000) / 10.0;
++	uint64_t ms = 0;
++	nsu_getmonotonic_ms(&ms);
++	return (double)ms;
++}
++
++static unsigned dukky_frame_index(jsthread *thread, uint32_t handle)
++{
++	unsigned i = 0;
++	while (i < thread->frame_count && thread->frame_handles[i] != handle) i++;
++	return i;
++}
++
++static void dukky_remove_frame(jsthread *thread, unsigned i)
++{
++	--thread->frame_count;
++	memmove(thread->frame_handles + i, thread->frame_handles + i + 1,
++	        (thread->frame_count - i) * sizeof(thread->frame_handles[0]));
++}
++
++duk_ret_t dukky_request_animation_frame(duk_context *ctx)
++{
++	jsthread *thread = dukky_heap(ctx)->owner;
++	duk_require_callable(ctx, 0);
++	if (!thread || thread->pending_destroy || thread->heap->closed) return DUK_RET_TYPE_ERROR;
++	if (thread->frame_count == FRAME_CAPACITY)
++		return duk_error(ctx, DUK_ERR_RANGE_ERROR, "Document animation frame queue is full");
++	uint32_t handle;
++	do {
++		handle = ++thread->next_frame_handle;
++	} while (!handle || dukky_frame_index(thread, handle) < thread->frame_count);
++	duk_push_heap_stash(ctx);
++	duk_get_prop_string(ctx, -1, FRAME_QUEUE);
++	duk_dup(ctx, 0);
++	duk_put_prop_index(ctx, -2, handle);
++	thread->frame_handles[thread->frame_count++] = handle;
++	duk_push_uint(ctx, handle);
++	return 1;
++}
++
++duk_ret_t dukky_cancel_animation_frame(duk_context *ctx)
++{
++	uint32_t handle = duk_to_uint32(ctx, 0);
++	jsthread *thread = dukky_heap(ctx)->owner;
++	if (!thread || thread->pending_destroy || thread->heap->closed) return 0;
++	unsigned i = dukky_frame_index(thread, handle);
++	if (i < thread->frame_count) {
++		duk_push_heap_stash(ctx);
++		duk_get_prop_string(ctx, -1, FRAME_QUEUE);
++		duk_del_prop_index(ctx, -1, handle);
++		dukky_remove_frame(thread, i);
++	}
++	return 0;
++}
++
+ static duk_ret_t dukky_enqueue_job(duk_context *ctx)
+ {
+ 	jsthread *thread = dukky_heap(ctx)->owner;
+@@ -999,6 +1067,8 @@
+ 	duk_push_heap_stash(ctx);
+ 	duk_push_bare_object(ctx);
+ 	duk_put_prop_string(ctx, -2, JOB_QUEUE);
++	duk_push_bare_object(ctx);
++	duk_put_prop_string(ctx, -2, FRAME_QUEUE);
+ 	duk_pop(ctx);
+ 
+ 	duk_eval_lstring(ctx, (const char *)jobs_js, jobs_js_len);
+@@ -1235,6 +1305,8 @@
+         thread->job_count = 0;
+ 	duk_push_heap_stash(CTX);
+ 	duk_del_prop_string(CTX, -1, JOB_QUEUE);
++	thread->frame_count = 0;
++	duk_del_prop_string(CTX, -1, FRAME_QUEUE);
+ 	duk_pop(CTX);
+ 	duk_int_t top = duk_get_top(CTX);
+ 
+@@ -1431,6 +1503,49 @@
+ 	duk_int_t ret = duk_pcall_method(ctx, argc);
+ 	heap->budget_depth--;
+ 	return ret;
++}
++
++struct animation_sample {
++	uint32_t handle;
++	double timestamp;
++};
++
++static duk_ret_t dukky_invoke_frame(duk_context *ctx, void *pw)
++{
++	struct animation_sample *sample = pw;
++	duk_push_heap_stash(ctx);
++	duk_get_prop_string(ctx, -1, FRAME_QUEUE);
++	duk_get_prop_index(ctx, -1, sample->handle);
++	duk_del_prop_index(ctx, -2, sample->handle);
++	duk_push_number(ctx, sample->timestamp);
++	duk_call(ctx, 1);
++	return 0;
++}
++
++void js_animation_frame(jsthread *thread, uint64_t origin_ms)
++{
++	if (!thread || !thread->frame_count || thread->heap->closed || thread->pending_destroy) return;
++	double now = dukky_monotonic_ms();
++	if (now - thread->last_frame_ms < 1000.0 / 60.0) return;
++	thread->last_frame_ms = now;
++	struct animation_sample sample = { .timestamp = now > origin_ms ? now - origin_ms : 0.0 };
++	uint32_t handles[FRAME_CAPACITY];
++	unsigned count = thread->frame_count;
++	memcpy(handles, thread->frame_handles, count * sizeof(handles[0]));
++	dukky_enter_thread(thread);
++	jsheap *heap = dukky_begin_budget(thread->ctx);
++	for (unsigned n = 0; n < count && !heap->closed && !thread->pending_destroy; n++) {
++		if (dukky_check_timeout(heap)) break;
++		sample.handle = handles[n];
++		unsigned i = dukky_frame_index(thread, sample.handle);
++		if (i == thread->frame_count) continue; /* cancelled during this frame */
++		dukky_remove_frame(thread, i);
++		if (duk_safe_call(thread->ctx, dukky_invoke_frame, &sample, 0, 0) != DUK_EXEC_SUCCESS)
++			thread->runtime_errors++;
++		dukky_checkpoint(thread);
++	}
++	heap->budget_depth--;
++	dukky_leave_thread(thread);
+ }
+ 
+ void dukky_push_generics(duk_context *ctx, const char *generic)
+--- a/content/handlers/javascript/duktape/dukky.h
++++ b/content/handlers/javascript/duktape/dukky.h
+@@ -68,6 +68,10 @@
+ duk_int_t dukky_pcall(duk_context *ctx, duk_size_t argc, bool reset_timeout);
+ 
+ /* Push a generics function onto the stack */
++double dukky_monotonic_ms(void);
++duk_ret_t dukky_request_animation_frame(duk_context *ctx);
++duk_ret_t dukky_cancel_animation_frame(duk_context *ctx);
++
+ void dukky_push_generics(duk_context *ctx, const char *generic);
+ 
+ /* Log the current stack frame if possible */
+--- a/content/handlers/javascript/duktape/Window.bnd
++++ b/content/handlers/javascript/duktape/Window.bnd
+@@ -33,11 +33,10 @@
+ 
+ static duk_ret_t window_performance_now(duk_context *ctx)
+ {
+-	uint64_t current;
++	double current = dukky_monotonic_ms();
+ 	duk_push_this(ctx);
+ 	if (!duk_get_prop_string(ctx, -1, MAGIC(PerformanceOrigin))) return DUK_RET_TYPE_ERROR;
+ 	double origin = duk_get_number(ctx, -1);
+-	nsu_getmonotonic_ms(&current);
+ 	duk_push_number(ctx, current >= origin ? (double)current - origin : 0);
+ 	return 1;
+ }
+@@ -640,6 +639,16 @@
+ 	duk_dup(ctx, 0);
+ 	duk_put_prop_string(ctx, -2, MAGIC(DocumentWindowName));
+ 	return 0;
++%}
++
++method Window::requestAnimationFrame()
++%{
++	return dukky_request_animation_frame(ctx);
++%}
++
++method Window::cancelAnimationFrame()
++%{
++	return dukky_cancel_animation_frame(ctx);
+ %}
+ 
+ method Window::alert()
+--- a/content/handlers/javascript/WebIDL/html.idl
++++ b/content/handlers/javascript/WebIDL/html.idl
+@@ -1429,7 +1429,8 @@
+   any showModalDialog(DOMString url, optional any argument); // deprecated
+ 
+   unsigned long requestAnimationFrame(FrameRequestCallback callback);
+-  void cancelAnimationFrame(unsigned long handle);
++  // The binding performs WebIDL ToUint32 including string and object inputs.
++  void cancelAnimationFrame(any handle);
+ 
+   void postMessage(any message, DOMString targetOrigin, optional sequence<Transferable> transfer);
+ 
+--- a/content/handlers/javascript/js.h
++++ b/content/handlers/javascript/js.h
+@@ -124,6 +124,9 @@
+ void js_destroythread(jsthread *thread);
+ 
+ /** Return per-document counts; a document without a thread has zero errors. */
++/* Run eligible callbacks at a visible document's rendering opportunity. */
++void js_animation_frame(jsthread *thread, uint64_t origin_ms);
++
+ void js_get_script_errors(const jsthread *thread, unsigned *compile, unsigned *runtime);
+ 
+ /** Hold the document through evaluation and restoration of currentScript.
+--- a/content/handlers/javascript/none/none.c
++++ b/content/handlers/javascript/none/none.c
+@@ -61,6 +61,8 @@
+ {
+ }
+ 
++void js_animation_frame(jsthread *thread, uint64_t origin_ms) { (void)thread; (void)origin_ms; }
++
+ void js_get_script_errors(const jsthread *thread, unsigned *compile, unsigned *runtime)
+ {
+ 	(void)thread;
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -245,6 +245,7 @@
+ struct html_script_errors {
+ 	unsigned compile, runtime;
+ };
++void html_animation_frame(struct hlcache_handle *h);
+ struct html_script_errors html_get_script_errors(struct hlcache_handle *h);
+ 
+ /**
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -2191,6 +2191,15 @@
+ 
+ 
+ /* Exported interface documented in html/html.h. */
++void html_animation_frame(hlcache_handle *h)
++{
++	if (h != NULL && content_get_type(h) == CONTENT_HTML) {
++		html_content *html = (html_content *)hlcache_handle_get_content(h);
++		if (html->enable_scripting && !html->aborted)
++			js_animation_frame(html->jsthread, html->navigation_start_ms);
++	}
++}
++
+ struct html_script_errors html_get_script_errors(hlcache_handle *h)
+ {
+ 	struct html_script_errors errors = {0};

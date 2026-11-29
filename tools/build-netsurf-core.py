@@ -27,9 +27,24 @@ CSS_OVERLAYS = ("grid", "math", "variables")
 
 def source_inputs():
     yield VENDOR / "sources.tar.xz"
+    yield VENDOR / "core-js-3.51.0.tgz"
+    yield ROOT / "tools/netsurf/web_builtins.py"
     yield from sorted(VENDOR.glob("*.patch"))
     yield VENDOR / "layout_grid.c"
-    for overlay in CSS_OVERLAYS:
+    yield VENDOR / "jobs.js"
+    yield VENDOR / "trusted-types.js"
+    yield VENDOR / "cssom.js"
+    yield VENDOR / "error-event.js"
+    yield VENDOR / "event-target-adapter.js"
+    yield VENDOR / "media-queries.js"
+    yield VENDOR / "message-channel.js"
+    yield VENDOR / "xml-http-request.js"
+    yield VENDOR / "abort-signal.js"
+    yield VENDOR / "hyperlinks.js"
+    yield VENDOR / "history.js"
+    yield VENDOR / "mutation-observer.js"
+    yield VENDOR / "custom-elements-1.6.1.tgz"
+    for overlay in (*CSS_OVERLAYS, "svg", "nanosvg", "quickjs-regexp"):
         yield from sorted(p for p in (VENDOR / overlay).rglob("*") if p.is_file())
 
 
@@ -55,12 +70,15 @@ def extract(output):
         upstream = stage / "netsurf-all-3.11"
         for patch in sorted(VENDOR.glob("*.patch")):
             project = patch.name.partition("-")[0]
-            if project not in ("libcss", "libdom"):
+            if project not in ("libcss", "libdom", "libhubbub", "nsgenbind"):
                 project = "netsurf"
             run(["patch", "--batch", "--fuzz=0", "-p1", "-i", patch], cwd=upstream / project)
         for overlay in CSS_OVERLAYS:
             if (VENDOR / overlay).is_dir():
                 shutil.copytree(VENDOR / overlay, upstream / "libcss", dirs_exist_ok=True)
+        shutil.copytree(VENDOR / "quickjs-regexp", upstream / "netsurf/content/handlers/javascript/duktape/quickjs-regexp")
+        shutil.copytree(VENDOR / "svg", upstream / "netsurf", dirs_exist_ok=True)
+        shutil.copytree(VENDOR / "nanosvg", upstream / "netsurf/content/handlers/image/nanosvg")
         shutil.copyfile(VENDOR / "layout_grid.c", upstream / "netsurf/content/handlers/html/layout_grid.c")
         stamp.unlink(missing_ok=True)
         for tree in list(stage.iterdir()):
@@ -83,8 +101,37 @@ def generate_bindings(upstream, out, compiler, env):
     bindings = Path("generated-js/duktape")
     (core / bindings).mkdir(parents=True, exist_ok=True)
     run([executable, "-I", js / "WebIDL", js / "duktape/netsurf.bnd", bindings], cwd=core, env=env)
-    for script in ("polyfill", "generics"):
-        data = (core / js / "duktape" / (script + ".js")).read_bytes()
+    builtins = core / bindings / "web-builtins.js"
+    run([sys.executable, ROOT / "tools/netsurf/web_builtins.py", VENDOR / "core-js-3.51.0.tgz", builtins])
+    for script in ("polyfill", "generics", "jobs", "components", "trusted_types"):
+        if script == "components":
+            package = VENDOR / "custom-elements-1.6.1.tgz"
+            if hashlib.sha256(package.read_bytes()).hexdigest() != "73e4a58ffcc80460baf8ac88aac7ff59c382a3a761574924781e4bed985a7503":
+                raise ValueError("custom-elements package checksum mismatch")
+            with tarfile.open(package) as archive:
+                registry = archive.extractfile("package/custom-elements.min.js").read()
+            # The pinned registry walks the whole document in _flush() for every
+            # define(), even when no element exists with the new name.
+            walk = b"V(a.h,document,{upgrade:"
+            import_link = b'if("link"===g.localName&&"import"===g.getAttribute("rel")){'
+            if registry.count(walk) != 1 or registry.count(import_link) != 1:
+                raise ValueError("unrecognized custom element registry flush")
+            registry = registry.replace(walk, b"walkRegistryCandidates(V,a.h,document,d,{upgrade:")
+            registry = registry.replace(import_link, import_link + b"registryHasImports=true;")
+            # Compile with the document realm. The page never needs eval permission.
+            data = (VENDOR / "mutation-observer.js").read_bytes().replace(
+                b"/* CUSTOM_ELEMENT_REGISTRY */", registry + b"\n")
+        else:
+            source = {"jobs": VENDOR / "jobs.js", "trusted_types": VENDOR / "trusted-types.js"}.get(
+                script, core / js / "duktape" / (script + ".js"))
+            data = source.read_bytes()
+        if script == "polyfill":
+            data = b"\n".join((builtins.read_bytes(), b"(function(){",
+                               (VENDOR / "event-target-adapter.js").read_bytes(), (VENDOR / "abort-signal.js").read_bytes(),
+                               data, (VENDOR / "message-channel.js").read_bytes(), (VENDOR / "media-queries.js").read_bytes(),
+                               (VENDOR / "xml-http-request.js").read_bytes(), b"}).call(this);",
+                               (VENDOR / "cssom.js").read_bytes(), (VENDOR / "error-event.js").read_bytes(),
+                               (VENDOR / "hyperlinks.js").read_bytes(), (VENDOR / "history.js").read_bytes()))
         rows = [", ".join(f"0x{b:02x}" for b in data[i:i + 16]) for i in range(0, len(data), 16)]
         name = script + "_js"
         (core / bindings / (script + ".js.inc")).write_text(
@@ -202,13 +249,20 @@ def build_locked(out, sdk, jobs):
         units.append((src, ["-I", libpng]))
     for src in sorted(jpeg.glob("*.c")):  # decoder-only vendor subset
         units.append((src, []))
+    regexp = netsurf / "content/handlers/javascript/duktape/quickjs-regexp"
+    units.extend((src, []) for src in sorted(regexp.glob("*.c")))
     listing = subprocess.check_output(["make", "-s", "-f", VENDOR / "core-sources.mk", "sources"], cwd=netsurf, text=True)
     core_flags = ["-I", netsurf, "-I", netsurf / "include", "-I", netsurf / "content/handlers",
                   "-I", netsurf / "generated-js", "-I", netsurf / "content/handlers/javascript/duktape",
+                  "-I", netsurf / "content/handlers/image/nanosvg", "-DWITH_NS_SVG",
                   "-I", jpeg, "-DWITH_BMP", "-DWITH_GIF", "-DWITH_PNG", "-DWITH_JPEG", "-DNETSURF_LOG_LEVEL=ERROR",
                   '-DNETSURF_HOMEPAGE="about:blank"', '-DNETSURF_BUILTIN_LOG_FILTER="level:ERROR"',
                   '-DNETSURF_BUILTIN_VERBOSE_FILTER="level:INFO"']
-    units.extend((netsurf / name, core_flags) for name in sorted(set(listing.split())))
+    # The interpreter and classic-script compiler share one translation unit.
+    # Optimize that hot path for speed while retaining the compact UI and bindings.
+    interpreter = "content/handlers/javascript/duktape/duktape.c"
+    for name in sorted(set(listing.split())):
+        units.append((netsurf / name, [*core_flags, "-O2"] if name == interpreter else core_flags))
 
     def compile_unit(unit):
         src, options = unit

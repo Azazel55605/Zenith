@@ -1,0 +1,93 @@
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -199,6 +199,13 @@
+ 		css_node_data_action action, void *pw, void *node,
+ 		void *clone_node, void *libcss_node_data);
+ 
++/* Evaluate one CSSOM media query list with the same parser and selection
++ * context used for stylesheet media rules. The context may be NULL before
++ * stylesheet selection has started. */
++css_error css_media_query_matches(const css_select_ctx *ctx,
++        const uint8_t *text, size_t length, const css_unit_ctx *units,
++        const css_media *media, bool *matches);
++
+ css_error css_select_ctx_create(css_select_ctx **result);
+ css_error css_select_ctx_destroy(css_select_ctx *ctx);
+ 
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -20,6 +20,8 @@
+ #include "select/dispatch.h"
+ #include "select/hash.h"
+ #include "select/mq.h"
++#include "parse/propstrings.h"
++#include "parse/parse.h"
+ #include "select/propset.h"
+ #include "select/font_face.h"
+ #include "select/select.h"
+@@ -259,6 +261,65 @@
+ 		rule = rule->next;
+ 	}
+ 	return false;
++}
++
++struct media_query_probe {
++        lwc_string **strings;
++        css_mq_query *query;
++};
++
++static css_error parse_media_tokens(const parserutils_vector *tokens, void *pw)
++{
++        struct media_query_probe *probe = pw;
++        unsigned depth = 0;
++        for (int32_t i = 0; ; i++) {
++                const css_token *t = parserutils_vector_peek(tokens, i);
++                if (!t) break;
++                if (t->type == CSS_TOKEN_FUNCTION || tokenIsChar(t, '(') ||
++                    tokenIsChar(t, '[') || tokenIsChar(t, '{')) {
++                        if (++depth > 64) return CSS_INVALID;
++                } else if (depth && (tokenIsChar(t, ')') || tokenIsChar(t, ']') ||
++                                     tokenIsChar(t, '}'))) depth--;
++        }
++        int32_t pos = 0;
++        return css__mq_parse_media_list(probe->strings, tokens, &pos, &probe->query);
++}
++
++/* Evaluate one CSSOM media query list with the same parser and selection
++ * context used for stylesheet media rules. The context may be NULL before
++ * stylesheet selection has started. */
++css_error css_media_query_matches(const css_select_ctx *ctx,
++        const uint8_t *text, size_t length, const css_unit_ctx *units,
++        const css_media *media, bool *matches)
++{
++        css_error error;
++        css_parser *parser = NULL;
++        struct media_query_probe probe = {0};
++        css_select_ctx *temporary = NULL;
++
++        if (!text || !units || !media || !matches) return CSS_BADPARM;
++        *matches = false;
++        if (!length) { *matches = true; return CSS_OK; }
++        if (length > 16384) return CSS_INVALID;
++        if (!ctx) {
++                error = css_select_ctx_create(&temporary);
++                if (error != CSS_OK) return error;
++                ctx = temporary;
++        }
++        error = css__propstrings_get(&probe.strings);
++        if (error == CSS_OK) {
++                error = css__parser_create_for_media_query("UTF-8", CSS_CHARSET_DICTATED, &parser);
++                if (error == CSS_OK) {
++                        error = css__parser_read_tokens(parser, text, length, parse_media_tokens, &probe);
++                        if (error == CSS_OK && probe.query)
++                                *matches = mq__list_match(probe.query, units, media, &ctx->str);
++                        css__mq_query_destroy(probe.query);
++                        css__parser_destroy(parser);
++                }
++                css__propstrings_unref();
++        }
++        if (temporary) css_select_ctx_destroy(temporary);
++        return error;
+ }
+ 
+ bool css_select_ctx_media_changed(const css_select_ctx *ctx,

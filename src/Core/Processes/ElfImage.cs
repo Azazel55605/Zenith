@@ -9,11 +9,12 @@ internal sealed record ElfSegment(ulong Address, int Offset, int FileBytes, int 
 {
     public int Pages => (MemoryBytes + 4095) / 4096;
 }
-internal sealed record ElfImage(ulong Entry, IReadOnlyList<ElfSegment> Segments)
+internal sealed record ElfImage(ulong Entry, IReadOnlyList<ElfSegment> Segments, int StackBytes)
 {
     public const int LegacyMaximumBytes = 256 * 1024, MaximumBytes = 4 * 1024 * 1024;
     public const ulong MinimumAddress = 0x400000, LegacyMaximumAddress = 0x2400000, MaximumAddress = 0x10400000;
     public const int MaximumResidentBytes = 64 * 1024 * 1024;
+    public const int MaximumStackBytes = 512 * 1024;
     internal sealed record Metadata(int Offset, byte[] Bytes);
     public static ElfImage Read(byte[] bytes, bool allowLarge = false)
     {
@@ -43,7 +44,8 @@ internal sealed record ElfImage(ulong Entry, IReadOnlyList<ElfSegment> Segments)
         if (count is < 1 or > 16 || table < 64 || table > (ulong)size || (ulong)(count * 56) > (ulong)size - table)
         { throw new IOException("invalid ELF program table"); }
         bytes = ReadAt((int)table, count * 56);
-        var segments = new List<ElfSegment>(); bool abi = false;
+        var segments = new List<ElfSegment>(); bool abi = false, hasStackHeader = false;
+        int stackBytes = ProcessArguments.StackBytes;
         for (int i = 0; i < count; i++)
         {
             int header = i * 56; uint type = U32(bytes, header), flags = U32(bytes, header + 4);
@@ -82,12 +84,19 @@ internal sealed record ElfImage(ulong Entry, IReadOnlyList<ElfSegment> Segments)
                 if (pages > MaximumResidentBytes / 4096) { throw new IOException("ELF resident image exceeds 64 MiB"); }
                 segments.Add(segment);
             }
-            else if (type != 0 && type != 0x6474e551) { throw new IOException("dynamic, TLS or unsupported ELF program type"); }
-            else if (type == 0x6474e551 && (flags & 1) != 0) { throw new IOException("executable user stack refused"); }
+            else if (type == 0x6474e551) // PT_GNU_STACK
+            {
+                if ((flags & 1) != 0) { throw new IOException("executable user stack refused"); }
+                if (hasStackHeader || memory > (ulong)(allowLarge ? MaximumStackBytes : ProcessArguments.StackBytes))
+                { throw new IOException("duplicate or oversized native stack request"); }
+                hasStackHeader = true;
+                stackBytes = Math.Max(stackBytes, ((int)memory + 4095) & ~4095);
+            }
+            else if (type != 0) { throw new IOException("dynamic, TLS or unsupported ELF program type"); }
         }
         if (!abi || segments.Count == 0 || !segments.Exists(segment => segment.Flags == 5 && entry >= segment.Address && entry - segment.Address < (ulong)segment.FileBytes))
         { throw new IOException("missing native ABI or file-backed executable entry"); }
-        return new(entry, segments.AsReadOnly());
+        return new(entry, segments.AsReadOnly(), stackBytes);
     }
     internal static void ReadExactly(Stream stream, byte[] buffer, int count)
     {

@@ -1,0 +1,12 @@
+--- a/src/core/attr.c
++++ b/src/core/attr.c
+@@ -564,7 +564,8 @@
+ 	bool nonce = a->namespace == NULL && dom_string_byte_length(name) == 5 &&
+ 			memcmp(dom_string_data(name), "nonce", 5) == 0;
+ 	if (nonce) err = dom_string_create(NULL, 0, &parsed);
+-	else err = dom_element_parse_attribute(a->parent, name, value, &parsed);
++	else if (a->parent) err = dom_element_parse_attribute(a->parent, name, value, &parsed);
++	else parsed = dom_string_ref(value);
+ 	dom_string_unref(name);
+ 	if (err != DOM_NO_ERR) {
+ 		return err;

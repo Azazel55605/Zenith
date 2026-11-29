@@ -1,0 +1,341 @@
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -242,8 +242,19 @@
+ bool html_page_restricts_scripts(struct hlcache_handle *h);
+ 
+ /** Uncaught errors while evaluating script elements in the current document. */
++enum html_script_failure {
++	HTML_SCRIPT_FAILURE_NONE, HTML_SCRIPT_FAILURE_SYNTAX, HTML_SCRIPT_FAILURE_TIMEOUT,
++	HTML_SCRIPT_FAILURE_SOURCE_SIZE, HTML_SCRIPT_FAILURE_RESOURCE, HTML_SCRIPT_FAILURE_TYPE,
++	HTML_SCRIPT_FAILURE_REFERENCE, HTML_SCRIPT_FAILURE_OTHER
++};
++enum html_script_callback {
++	HTML_SCRIPT_CALLBACK_SCRIPT, HTML_SCRIPT_CALLBACK_MICROTASK,
++	HTML_SCRIPT_CALLBACK_ANIMATION, HTML_SCRIPT_CALLBACK_MUTATION
++};
+ struct html_script_errors {
+ 	unsigned compile, runtime;
++	enum html_script_failure last_compile, last_runtime;
++	enum html_script_callback runtime_callback;
+ };
+ void html_animation_frame(struct hlcache_handle *h);
+ struct html_script_errors html_get_script_errors(struct hlcache_handle *h);
+--- a/content/handlers/javascript/js.h
++++ b/content/handlers/javascript/js.h
+@@ -127,7 +127,8 @@
+ /* Run eligible callbacks at a visible document's rendering opportunity. */
+ void js_animation_frame(jsthread *thread, uint64_t origin_ms);
+ 
+-void js_get_script_errors(const jsthread *thread, unsigned *compile, unsigned *runtime);
++struct html_script_errors;
++void js_get_script_errors(const jsthread *thread, struct html_script_errors *out);
+ 
+ /** Hold the document through evaluation and restoration of currentScript.
+  * Leaving the outermost script runs queued microtasks. */
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -2275,7 +2275,7 @@
+ 	struct html_script_errors errors = {0};
+ 	if (h != NULL && content_get_type(h) == CONTENT_HTML) {
+ 		html_content *html = (html_content *)hlcache_handle_get_content(h);
+-		js_get_script_errors(html->jsthread, &errors.compile, &errors.runtime);
++		js_get_script_errors(html->jsthread, &errors);
+ 	}
+ 	return errors;
+ }
+--- a/content/handlers/javascript/duktape/duk_custom.h
++++ b/content/handlers/javascript/duktape/duk_custom.h
+@@ -64,6 +64,7 @@
+ #define DUK_USE_INTERRUPT_COUNTER
+ 
+ extern duk_bool_t dukky_check_timeout(void *udata);
++extern void dukky_compile_resource_limit(void *udata);
+ #define DUK_USE_EXEC_TIMEOUT_CHECK dukky_check_timeout
+ 
+ #include "netsurf/inttypes.h"
+--- a/content/handlers/javascript/duktape/duktape.c
++++ b/content/handlers/javascript/duktape/duktape.c
+@@ -12555,6 +12555,7 @@
+ 	DUK_ERROR_RAW(thr, filename, linenumber, DUK_ERR_ERROR, DUK_STR_INTERNAL_ERROR);
+ }
+ DUK_INTERNAL DUK_COLD void duk_err_error_alloc_failed(duk_hthread *thr, const char *filename, duk_int_t linenumber) {
++	dukky_compile_resource_limit(thr->heap->heap_udata);
+ 	DUK_ERROR_RAW(thr, filename, linenumber, DUK_ERR_ERROR, DUK_STR_ALLOC_FAILED);
+ }
+ DUK_INTERNAL DUK_COLD void duk_err_error(duk_hthread *thr, const char *filename, duk_int_t linenumber, const char *message) {
+@@ -69539,6 +69540,7 @@
+ 	DUK_ASSERT(comp_ctx != NULL);
+ 	DUK_ASSERT(comp_ctx->recursion_depth >= 0);
+ 	if (comp_ctx->recursion_depth >= comp_ctx->recursion_limit || DUK_USE_NATIVE_STACK_CHECK()) {
++		dukky_compile_resource_limit(comp_ctx->thr->heap->heap_udata);
+ 		DUK_ERROR_RANGE(comp_ctx->thr, DUK_STR_COMPILER_RECURSION_LIMIT);
+ 		DUK_WO_NORETURN(return;);
+ 	}
+@@ -70309,6 +70311,7 @@
+ 	return;
+ 
+ fail_bc_limit:
++	dukky_compile_resource_limit(comp_ctx->thr->heap->heap_udata);
+ 	DUK_ERROR_RANGE(comp_ctx->thr, DUK_STR_BYTECODE_LIMIT);
+ 	DUK_WO_NORETURN(return;);
+ }
+@@ -70599,6 +70602,7 @@
+ 	return;
+ 
+ error_outofregs:
++	dukky_compile_resource_limit(comp_ctx->thr->heap->heap_udata);
+ 	DUK_ERROR_RANGE(comp_ctx->thr, DUK_STR_REG_LIMIT);
+ 	DUK_WO_NORETURN(return;);
+ }
+@@ -70698,6 +70702,7 @@
+ 	return;
+ 
+ error_outofregs:
++	dukky_compile_resource_limit(comp_ctx->thr->heap->heap_udata);
+ 	DUK_ERROR_RANGE(comp_ctx->thr, DUK_STR_REG_LIMIT);
+ 	DUK_WO_NORETURN(return;);
+ }
+@@ -70737,6 +70742,7 @@
+ 	return;
+ 
+ error_outofregs:
++	dukky_compile_resource_limit(comp_ctx->thr->heap->heap_udata);
+ 	DUK_ERROR_RANGE(comp_ctx->thr, DUK_STR_REG_LIMIT);
+ 	DUK_WO_NORETURN(return;);
+ }
+@@ -70838,6 +70844,7 @@
+ 	return;
+ 
+ fail_bc_limit:
++	dukky_compile_resource_limit(comp_ctx->thr->heap->heap_udata);
+ 	DUK_ERROR_RANGE(comp_ctx->thr, DUK_STR_BYTECODE_LIMIT);
+ 	DUK_WO_NORETURN(return;);
+ }
+@@ -70904,6 +70911,7 @@
+ 			                 (long) reg_catch,
+ 			                 (long) const_varname,
+ 			                 (long) const_varname));
++			dukky_compile_resource_limit(comp_ctx->thr->heap->heap_udata);
+ 			DUK_ERROR_RANGE(comp_ctx->thr, DUK_STR_REG_LIMIT);
+ 			DUK_WO_NORETURN(return;);
+ 		}
+@@ -71109,6 +71117,7 @@
+ 	comp_ctx->curr_func.temp_next += num;
+ 
+ 	if (comp_ctx->curr_func.temp_next > DUK__MAX_TEMPS) { /* == DUK__MAX_TEMPS is OK */
++		dukky_compile_resource_limit(comp_ctx->thr->heap->heap_udata);
+ 		DUK_ERROR_RANGE(comp_ctx->thr, DUK_STR_TEMP_LIMIT);
+ 		DUK_WO_NORETURN(return 0;);
+ 	}
+@@ -71194,6 +71203,7 @@
+ 	}
+ 
+ 	if (n > DUK__MAX_CONSTS) {
++		dukky_compile_resource_limit(comp_ctx->thr->heap->heap_udata);
+ 		DUK_ERROR_RANGE(comp_ctx->thr, DUK_STR_CONST_LIMIT);
+ 		DUK_WO_NORETURN(return 0;);
+ 	}
+@@ -76404,6 +76414,7 @@
+ 	return;
+ 
+ error_outofregs:
++	dukky_compile_resource_limit(thr->heap->heap_udata);
+ 	DUK_ERROR_RANGE(thr, DUK_STR_REG_LIMIT);
+ 	DUK_WO_NORETURN(return;);
+ 
+@@ -77032,6 +77043,7 @@
+ 	fnum = old_func.fnum_next++;
+ 
+ 	if (fnum > DUK__MAX_FUNCS) {
++		dukky_compile_resource_limit(comp_ctx->thr->heap->heap_udata);
+ 		DUK_ERROR_RANGE(comp_ctx->thr, DUK_STR_FUNC_LIMIT);
+ 		DUK_WO_NORETURN(return 0;);
+ 	}
+@@ -87708,6 +87720,7 @@
+ 	return;
+ 
+ fail_token_limit:
++	dukky_compile_resource_limit(lex_ctx->thr->heap->heap_udata);
+ 	DUK_ERROR_RANGE(lex_ctx->thr, DUK_STR_TOKEN_LIMIT);
+ 	DUK_WO_NORETURN(return;);
+ 
+@@ -88078,6 +88091,7 @@
+ 	return;
+ 
+ fail_token_limit:
++	dukky_compile_resource_limit(lex_ctx->thr->heap->heap_udata);
+ 	DUK_ERROR_RANGE(lex_ctx->thr, DUK_STR_TOKEN_LIMIT);
+ 	DUK_WO_NORETURN(return;);
+ 
+@@ -91250,6 +91264,7 @@
+ 
+ 	duk_native_stack_check(re_ctx->thr);
+ 	if (re_ctx->recursion_depth >= re_ctx->recursion_limit) {
++		dukky_compile_resource_limit(re_ctx->thr->heap->heap_udata);
+ 		DUK_ERROR_RANGE(re_ctx->thr, DUK_STR_REGEXP_COMPILER_RECURSION_LIMIT);
+ 		DUK_WO_NORETURN(return;);
+ 	}
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -86,7 +86,8 @@
+ 	unsigned int live_threads; /**< number of live threads */
+ 	uint64_t exec_start_time;
+ 	unsigned budget_depth;
+-	bool compiling_classic_script;
++	bool compiling_classic_script, compile_resource_limit;
++	unsigned timeout_hits;
+         unsigned classic_execution_ms;
+ 	size_t allocated;
+ 	bool closed;
+@@ -101,7 +102,7 @@
+ struct jsthread {
+ 	bool pending_destroy; /**< Whether this thread is pending destruction */
+ 	unsigned int in_use; /**< The number of times this thread is in use */
+-	unsigned compile_errors, runtime_errors;
++	struct html_script_errors errors;
+ 	unsigned job_head, job_count;
+ 	uint32_t frame_handles[FRAME_CAPACITY], next_frame_handle;
+ 	unsigned frame_count;
+@@ -113,6 +114,37 @@
+ 	jsheap *heap; /**< The heap this thread belongs to */
+ 	duk_context *ctx; /**< The duktape thread context */
+ };
++
++void dukky_compile_resource_limit(void *udata)
++{
++	jsheap *heap = udata;
++	if (heap && heap->compiling_classic_script) heap->compile_resource_limit = true;
++}
++
++/* duk_get_error_code inspects native prototype pointers without invoking
++ * getters, coercions or page exception handlers. */
++static void dukky_runtime_failure(jsthread *thread, unsigned before, enum html_script_callback callback)
++{
++	duk_errcode_t code = duk_get_error_code(thread->ctx, -1);
++	enum html_script_failure cause = HTML_SCRIPT_FAILURE_OTHER;
++	if (code == DUK_ERR_RANGE_ERROR && before != thread->heap->timeout_hits)
++		cause = HTML_SCRIPT_FAILURE_TIMEOUT;
++	else if (code == DUK_ERR_TYPE_ERROR) cause = HTML_SCRIPT_FAILURE_TYPE;
++	else if (code == DUK_ERR_REFERENCE_ERROR) cause = HTML_SCRIPT_FAILURE_REFERENCE;
++	thread->errors.runtime++;
++	thread->errors.last_runtime = cause;
++	thread->errors.runtime_callback = callback;
++}
++
++static void dukky_protected_job(jsthread *thread, duk_safe_call_function fn, void *data,
++		enum html_script_callback callback)
++{
++	unsigned before = thread->heap->timeout_hits;
++	/* Keep a single result slot so failed calls retain the thrown value. */
++	if (duk_safe_call(thread->ctx, fn, data, 0, 1) != DUK_EXEC_SUCCESS)
++		dukky_runtime_failure(thread, before, callback);
++	duk_pop(thread->ctx);
++}
+ 
+ static duk_ret_t dukky_populate_object(duk_context *ctx, void *udata)
+ {
+@@ -1200,8 +1232,7 @@
+                 dom_node_get_next_sibling(changed, &m.next);
+         }
+         jsheap *heap = dukky_begin_budget(thread->ctx);
+-        if (duk_safe_call(thread->ctx, observer_collect, &m, 0, 0) != DUK_EXEC_SUCCESS)
+-                thread->runtime_errors++;
++        dukky_protected_job(thread, observer_collect, &m, HTML_SCRIPT_CALLBACK_MUTATION);
+         heap->budget_depth--;
+         dom_node_unref(m.previous);
+         dom_node_unref(m.next);
+@@ -1524,8 +1555,7 @@
+ 		thread->job_head = (index + 1) % JOB_CAPACITY;
+ 		thread->job_count--;
+ 		dukky_begin_budget(thread->ctx);
+-		if (duk_safe_call(thread->ctx, dukky_run_one_job, &index, 0, 0) != DUK_EXEC_SUCCESS)
+-			thread->runtime_errors++;
++		dukky_protected_job(thread, dukky_run_one_job, &index, HTML_SCRIPT_CALLBACK_MICROTASK);
+ 		heap->budget_depth--;
+ 		if (dukky_monotonic_ms() >= yield_at) break;
+ 	}
+@@ -1587,9 +1617,11 @@
+ 	 * so only test for execution timeout if we've recorded a
+ 	 * start time.
+ 	 */
+-	return heap && heap->budget_depth != 0 && now - heap->exec_start_time >=
++	bool expired = heap && heap->budget_depth != 0 && now - heap->exec_start_time >=
+ 			(heap->compiling_classic_script ? JS_CLASSIC_COMPILE_TIMEOUT_MS :
+                          heap->classic_execution_ms ? heap->classic_execution_ms : JS_EXEC_TIMEOUT_MS);
++	if (expired) heap->timeout_hits++;
++	return expired;
+ }
+ 
+ static void dukky_dump_error(duk_context *ctx)
+@@ -1672,8 +1704,7 @@
+ 		if (i == thread->frame_count) continue; /* cancelled during this frame */
+ 		dukky_remove_frame(thread, i);
+ 		dukky_begin_budget(thread->ctx);
+-		if (duk_safe_call(thread->ctx, dukky_invoke_frame, &sample, 0, 0) != DUK_EXEC_SUCCESS)
+-			thread->runtime_errors++;
++		dukky_protected_job(thread, dukky_invoke_frame, &sample, HTML_SCRIPT_CALLBACK_ANIMATION);
+ 		heap->budget_depth--;
+ 		dukky_checkpoint(thread);
+ 	}
+@@ -1709,10 +1740,9 @@
+ 
+ 
+ /* exported interface documented in js.h */
+-void js_get_script_errors(const jsthread *thread, unsigned *compile, unsigned *runtime)
+-{
+-	*compile = thread ? thread->compile_errors : 0;
+-	*runtime = thread ? thread->runtime_errors : 0;
++void js_get_script_errors(const jsthread *thread, struct html_script_errors *out)
++{
++	*out = thread ? thread->errors : (struct html_script_errors){0};
+ }
+ 
+ bool
+@@ -1741,10 +1771,15 @@
+ 	jsheap *heap = dukky_begin_budget(CTX);
+ 	bool top_level = heap->budget_depth == 1;
+ 	if (txtlen > 16u * 1024u * 1024u) {
+-		thread->compile_errors++;
++		thread->errors.compile++;
++		if (top_level) thread->errors.last_compile = HTML_SCRIPT_FAILURE_SOURCE_SIZE;
+ 		goto out;
+ 	}
+-	if (top_level) heap->compiling_classic_script = true;
++	unsigned before = heap->timeout_hits;
++	if (top_level) {
++		heap->compiling_classic_script = true;
++		heap->compile_resource_limit = false;
++	}
+ 	if (name != NULL) {
+ 		duk_push_string(CTX, name);
+ 	} else {
+@@ -1763,7 +1798,17 @@
+ 		(void)nsu_getmonotonic_ms(&heap->exec_start_time);
+ 	}
+ 	if (result != DUK_EXEC_SUCCESS) {
+-		thread->compile_errors++;
++		thread->errors.compile++;
++		if (top_level) {
++			duk_errcode_t code = duk_get_error_code(CTX, -1);
++			if (heap->timeout_hits != before && code == DUK_ERR_RANGE_ERROR)
++				thread->errors.last_compile = HTML_SCRIPT_FAILURE_TIMEOUT;
++			else if (heap->compile_resource_limit)
++				thread->errors.last_compile = HTML_SCRIPT_FAILURE_RESOURCE;
++			else if (code == DUK_ERR_SYNTAX_ERROR)
++				thread->errors.last_compile = HTML_SCRIPT_FAILURE_SYNTAX;
++			else thread->errors.last_compile = HTML_SCRIPT_FAILURE_OTHER;
++		}
+ 		NSLOG(dukky, DEBUG, "Failed to compile JavaScript input");
+ 		goto handle_error;
+ 	}
+@@ -1771,8 +1816,9 @@
+ 	/* The Script goal evaluates with a Window global this, including when
+ 	 * the script's own directive prologue requests strict mode. */
+ 	duk_push_global_object(CTX);
++	before = heap->timeout_hits;
+ 	if (duk_pcall_method(CTX, 0) == DUK_EXEC_ERROR) {
+-		thread->runtime_errors++;
++		dukky_runtime_failure(thread, before, HTML_SCRIPT_CALLBACK_SCRIPT);
+ 		NSLOG(dukky, DEBUG, "Failed to execute JavaScript");
+ 		goto handle_error;
+ 	}

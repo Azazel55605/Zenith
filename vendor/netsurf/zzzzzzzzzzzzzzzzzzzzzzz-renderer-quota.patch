@@ -1,0 +1,5 @@
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -54 +54 @@
+-enum { DOCUMENT_HEAP_LIMIT = 64 * 1024 * 1024, ALL_HEAPS_LIMIT = 72 * 1024 * 1024 };
++enum { DOCUMENT_HEAP_LIMIT = 160 * 1024 * 1024, ALL_HEAPS_LIMIT = 176 * 1024 * 1024 };

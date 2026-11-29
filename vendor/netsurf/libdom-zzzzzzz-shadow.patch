@@ -1,0 +1,819 @@
+--- a/include/dom/events/event.h
++++ b/include/dom/events/event.h
+@@ -21,6 +21,14 @@
+ 
+ typedef struct dom_event dom_event;
+ 
++void dom_event_set_composed(dom_event *event, bool composed);
++bool dom_event_is_composed(dom_event *event);
++bool dom_event_is_capturing(dom_event *event);
++bool dom_event_immediate_propagation_stopped(dom_event *event);
++/* Returns referenced nodes in dispatch order from target to document, subject
++ * to closed shadow boundaries. The caller releases each node and the array. */
++dom_exception dom_event_composed_path(dom_event *event, dom_event_target ***out, size_t *length);
++
+ /* The ref/unref methods define */
+ void _dom_event_ref(dom_event *evt);
+ #define dom_event_ref(n) _dom_event_ref((dom_event *) (n))
+--- a/include/dom/html/html_element.h
++++ b/include/dom/html/html_element.h
+@@ -17,6 +17,17 @@
+ dom_exception dom_html_element_set_nonce(dom_html_element *element, dom_string *value);
+ 
+ struct dom_document_fragment;
++/* Results are referenced nodes; DOM traversal itself remains tree scoped. */
++dom_exception dom_shadow_attach(dom_node *host, bool closed, dom_node **root);
++dom_exception dom_shadow_get_host(dom_node *root, dom_node **out);
++dom_exception dom_shadow_get_root(dom_node *host, bool include_closed, dom_node **out);
++dom_node *dom_shadow_containing_root(dom_node *node);
++bool dom_shadow_is_slot(dom_node *node);
++dom_exception dom_shadow_assigned_slot(dom_node *node, bool include_closed, dom_node **out);
++dom_exception dom_shadow_next_assigned(dom_node *slot, dom_node *previous, dom_node **out);
++dom_exception dom_flat_parent(dom_node *node, dom_node **out);
++dom_exception dom_flat_first_child(dom_node *node, dom_node **out);
++dom_exception dom_flat_next_sibling(dom_node *node, dom_node **out);
+ /** Returns a referenced content fragment for an HTML template, NULL otherwise. */
+ dom_exception dom_html_template_get_content(dom_node *node, struct dom_document_fragment **result);
+ 
+--- a/src/core/document.c
++++ b/src/core/document.c
+@@ -132,6 +132,7 @@
+ 		return err;
+ 	}
+ 
++	doc->has_shadow_roots = false;
+ 	doc->nodelists = NULL;
+ 
+ 	err = _dom_node_initialise(&doc->base, doc, DOM_DOCUMENT_NODE,
+@@ -1436,6 +1437,10 @@
+ 	dom_node_internal *child, *r;
+ 	dom_user_data *ud;
+ 
++	if (_dom_shadow_host(n)) {
++		*result = NULL;
++		return opt == DOM_NODE_ADOPTED ? DOM_HIERARCHY_REQUEST_ERR : DOM_NOT_SUPPORTED_ERR;
++	}
+ 	if (opt == DOM_NODE_ADOPTED && _dom_node_readonly(n))
+ 		return DOM_NO_MODIFICATION_ALLOWED_ERR;
+ 	
+--- a/src/core/document.h
++++ b/src/core/document.h
+@@ -41,7 +41,8 @@
+  * this. 
+  */
+ struct dom_document {
+-	dom_node_internal base;		/**< Base node */
++	dom_node_internal base;
++	bool has_shadow_roots;		/**< Base node */
+ 
+ 	struct dom_doc_nl *nodelists;	/**< List of active nodelists */
+ 
+--- a/src/core/element.c
++++ b/src/core/element.c
+@@ -22,6 +22,7 @@
+ #include <dom/events/events.h>
+ 
+ #include "core/attr.h"
++#include "core/doc_fragment.h"
+ #include "core/document.h"
+ #include "core/element.h"
+ #include "core/node.h"
+@@ -589,6 +590,8 @@
+ 	assert(doc != NULL);
+ 
+ 	el->attributes = NULL;
++	el->shadow = NULL;
++	el->shadow_closed = false;
+ 
+ 	/* Initialise the base class */
+ 	err = _dom_node_initialise(&el->base, doc, DOM_ELEMENT_NODE,
+@@ -616,6 +619,10 @@
+  */
+ void _dom_element_finalise(struct dom_element *ele)
+ {
++	if (ele->shadow) {
++		_dom_fragment_set_host(ele->shadow, NULL);
++		dom_node_unref(ele->shadow);
++	}
+ 	/* Destroy attributes attached to this node */
+ 	if (ele->attributes != NULL) {
+ 		_dom_element_attr_list_destroy(ele->attributes);
+@@ -1551,6 +1558,8 @@
+ {
+ 	dom_exception err;
+ 	uint32_t classnr;
++	new->shadow = NULL;
++	new->shadow_closed = false;
+ 
+ 	if (old->attributes != NULL) {
+ 		/* Copy the attribute list */
+--- a/src/core/element.h
++++ b/src/core/element.h
+@@ -29,6 +29,8 @@
+ struct dom_element {
+ 	struct dom_node_internal base;		/**< Base node */
+ 
++	struct dom_document_fragment *shadow;
++	bool shadow_closed;
+ 	struct dom_attr_list *attributes;	/**< Element attributes */
+ 
+ 	dom_string *id_ns;	/**< The id attribute's namespace */
+--- a/src/core/node.c
++++ b/src/core/node.c
+@@ -1113,6 +1113,10 @@
+ 
+ 	assert(node->owner != NULL);
+ 
++	if (_dom_shadow_host(node)) {
++		*result = NULL;
++		return DOM_NOT_SUPPORTED_ERR;
++	}
+ 	err = dom_node_copy(node, &n);
+ 	if (err != DOM_NO_ERR) {
+ 		return err;
+@@ -2376,236 +2380,124 @@
+ }
+ 
+ 
+-/** Helper for allocating/expanding array of event targets */
+-static inline dom_exception _dom_event_targets_expand(
+-		uint32_t *ntargets_allocated,
+-		dom_event_target ***targets)
+-{
+-	dom_event_target **t = *targets;
+-	uint32_t size = *ntargets_allocated;
+-
+-	if (t == NULL) {
+-		/* Create the event target list */
+-		size = 64;
+-		t = calloc(sizeof(*t), size);
+-		if (t == NULL) {
+-			return DOM_NO_MEM_ERR;
+-		}
+-	} else {
+-		/* Extend events target list */
+-		dom_event_target **tmp = realloc(t, size * 2 * sizeof(*t));
+-		if (tmp == NULL) {
+-			return DOM_NO_MEM_ERR;
+-		}
+-		memset(tmp + size, 0, size * sizeof(*tmp));
+-		t = tmp;
+-		size *= 2;
+-	}
+-
+-	*ntargets_allocated = size;
+-	*targets = t;
+-
+-	return DOM_NO_ERR;
++static dom_exception invoke_event_listener(dom_event *evt, size_t index,
++		dom_event_flow_phase phase, bool *success)
++{
++	struct dom_event_path_entry *entry = &evt->path[index];
++	evt->path_index = index;
++	evt->invoking_capture = phase == DOM_CAPTURING_PHASE;
++	evt->target = (dom_event_target *)entry->adjusted_target;
++	evt->current = (dom_event_target *)entry->node;
++	evt->phase = entry->node == entry->adjusted_target ? DOM_AT_TARGET : phase;
++	/* Host/target capture and bubble listeners each run once, both seeing AT_TARGET. */
++	return _dom_event_target_dispatch(evt->current, &entry->node->eti, evt, phase, success);
+ }
+ 
+-/**
+- * Dispatch an event into the implementation's event model
+- *
+- * \param et       The EventTarget object
+- * \param evt      The event object
+- * \param success  Indicates whether any of the listeners which handled the 
+- *                 event called Event.preventDefault(). If 
+- *                 Event.preventDefault() was called the returned value is 
+- *                 false, else it is true.
+- * \return DOM_NO_ERR                     on success
+- *         DOM_DISPATCH_REQUEST_ERR       If the event is already in dispatch
+- *         DOM_UNSPECIFIED_EVENT_TYPE_ERR If the type of the event is Null or
+- *                                        empty string.
+- *         DOM_NOT_SUPPORTED_ERR          If the event is not created by 
+- *                                        Document.createEvent
+- *         DOM_INVALID_CHARACTER_ERR      If the type of this event is not a
+- *                                        valid NCName.
+- */
+ dom_exception _dom_node_dispatch_event(dom_event_target *et,
+ 		struct dom_event *evt, bool *success)
+ {
+-	dom_exception err, ret = DOM_NO_ERR;
+-	dom_node_internal *target = (dom_node_internal *) et;
+-	dom_document *doc;
+-	dom_document_event_internal *dei = NULL;
+-	dom_event_target **targets;
+-	uint32_t ntargets, ntargets_allocated, targetnr;
+-	void *pw;
+-
+-	assert(et != NULL);
+-	assert(evt != NULL);
+-
+-	/* To test whether this event is in dispatch */
+-	if (evt->in_dispatch == true) {
+-		return DOM_DISPATCH_REQUEST_ERR;
+-	} else {
+-		evt->in_dispatch = true;
+-	}
+-
+-	if (evt->type == NULL || dom_string_byte_length(evt->type) == 0) {
+-		return DOM_UNSPECIFIED_EVENT_TYPE_ERR;
+-	}
+-
+-	/* A Document has no ownerDocument, but is itself an EventTarget. */
+-	doc = target->type == DOM_DOCUMENT_NODE ? (dom_document *)target : dom_node_get_owner(et);
+-	if (doc == NULL) {
+-		/* TODO: In the progress of parsing, many Nodes in the DTD has
+-		 * no document at all, do nothing for this kind of node */
+-		return DOM_NO_ERR;
+-	}
+-	
++	dom_node_internal *source = (dom_node_internal *)et;
++	dom_document *doc = source->type == DOM_DOCUMENT_NODE ?
++			(dom_document *)source : dom_node_get_owner(et);
++	if (evt->in_dispatch) return DOM_DISPATCH_REQUEST_ERR;
++	if (!evt->type || !dom_string_byte_length(evt->type)) return DOM_UNSPECIFIED_EVENT_TYPE_ERR;
+ 	*success = true;
++	if (!doc) return DOM_NO_ERR;
++	struct dom_event_path_entry local[16], *path = local;
++	size_t size = 0, capacity = sizeof(local) / sizeof(local[0]);
++	dom_node_internal *adjusted = source;
++	dom_node_internal *source_root = source;
++	if (doc->has_shadow_roots)
++		while (source_root->parent) source_root = source_root->parent;
++	bool closed_slot = false, observed = false, clear_target = false;
++	dom_exception err = DOM_NO_ERR;
++	dom_document_event_internal *dei = &doc->dei;
++	void *pw = dei->actions_ctx;
+ 
+-	/* Initialise array of targets for capture/bubbling phases */
+-	targets = NULL;
+-	ntargets_allocated = 0;
+-	ntargets = 0;
+-
+-	/* Capture and bubble visit ancestors. The target is dispatched separately. */
+-	for (target = target->parent; target != NULL; target = target->parent) {
+-		struct listener_entry *le = target->eti.listeners;
+-		bool target_has_listener = false;
+-
+-		if (le == NULL) {
+-			/* This event target isn't listening to anything */
+-			continue;
+-		}
+-
+-		/* Check whether the event target is listening for this
+-		 * event type */
+-		do {
+-			if (dom_string_isequal(le->type, evt->type)) {
+-				target_has_listener = true;
+-				break;
+-			}
+-			le = (struct listener_entry *) le->list.next;
+-		} while (le != target->eti.listeners);
+-
+-		if (target_has_listener == false) {
+-			continue;
+-		}
+-
+-		/* The event target is listening for this event type,
+-		 * so add it to the array. */
+-		if (ntargets == ntargets_allocated) {
+-			err = _dom_event_targets_expand(&ntargets_allocated,
+-					&targets);
+-			if (err != DOM_NO_ERR) {
+-				ret = err;
+-				goto cleanup;
++	/* Freeze nodes, target retargeting and closed-slot boundaries before
++	 * callbacks can move or remove any ancestor. The ordinary shallow
++	 * document path fits in local storage without a heap allocation. */
++	for (dom_node_internal *node = source; node;) {
++		if (size == capacity) {
++			if (capacity > SIZE_MAX / 2 / sizeof(*path)) { err = DOM_NO_MEM_ERR; goto release; }
++			struct dom_event_path_entry *grown = malloc(2 * capacity * sizeof(*path));
++			if (!grown) { err = DOM_NO_MEM_ERR; goto release; }
++			memcpy(grown, path, size * sizeof(*path));
++			if (path != local) free(path);
++			path = grown;
++			capacity *= 2;
++		}
++		dom_node_internal *host = _dom_shadow_host(node);
++		path[size++] = (struct dom_event_path_entry){(dom_node_internal *)dom_node_ref(node), adjusted,
++			host && ((dom_element *)host)->shadow_closed, closed_slot};
++		observed |= node->eti.listeners != NULL;
++		closed_slot = false;
++		if (host) {
++			if (!evt->composed && node == source_root) { clear_target = true; break; }
++			/* Entering a slot's shadow tree never retargets its light child. */
++			dom_node_internal *root = adjusted;
++			while (root->parent) root = root->parent;
++			if (node == root) adjusted = host;
++			node = host;
++		} else {
++			dom_node *slot = NULL;
++			if (doc->has_shadow_roots) err = dom_shadow_assigned_slot((dom_node *)node, true, &slot);
++			if (err != DOM_NO_ERR) goto release;
++			if (slot) {
++				dom_node_internal *slot_root = (dom_node_internal *)slot;
++				while (slot_root->parent) slot_root = slot_root->parent;
++				host = _dom_shadow_host(slot_root);
++				closed_slot = host && ((dom_element *)host)->shadow_closed;
++				node = (dom_node_internal *)slot;
++				dom_node_unref(slot); /* still owned by its captured tree */
++			} else {
++				node = node->parent;
+ 			}
+ 		}
+-		targets[ntargets++] = (dom_event_target *)dom_node_ref(target);
+ 	}
+ 
+-	/* The embedding handles unobserved mutation notifications internally.
+-	 * Stamp a publicly observable event before invoking any callbacks. */
+-	if (evt->timestamp_pending &&
+-			(ntargets != 0 || ((dom_node_internal *)et)->eti.listeners != NULL))
+-		_dom_event_materialise_timestamp(evt);
+-
+-	/* Fill the target of the event */
++	if (observed && evt->timestamp_pending) _dom_event_materialise_timestamp(evt);
++	dom_node_unref(evt->target); /* Previously dispatched events own their last target. */
++	evt->in_dispatch = true;
++	evt->path = path;
++	evt->path_length = size;
+ 	evt->target = et;
+-	evt->phase = DOM_CAPTURING_PHASE;
+-
+-	/* The started callback of default action */
+-	dei = &doc->dei;
+-	pw = dei->actions_ctx;
+-	if (dei->actions != NULL) {
+-		dom_default_action_callback cb = dei->actions(evt->type,
+-				DOM_DEFAULT_ACTION_STARTED, &pw);
+-		if (cb != NULL) {
+-			cb(evt, pw);
+-		}
+-	}
+-
+-	/* The capture phase */
+-	for (targetnr = ntargets; targetnr > 0; --targetnr) {
+-		dom_node_internal *node =
+-			(dom_node_internal *) targets[targetnr - 1];
+-
+-		err = _dom_event_target_dispatch(targets[targetnr - 1],
+-				&node->eti, evt, DOM_CAPTURING_PHASE, success);
+-		if (err != DOM_NO_ERR) {
+-			ret = err;
+-			goto cleanup;
+-		}
+-		/* If the stopImmediatePropagation or stopPropagation is
+-		 * called, we should break */
+-		if (evt->stop_now == true || evt->stop == true)
+-			goto cleanup;
+-	}
+-
+-	/* Target phase */
+-	evt->phase = DOM_AT_TARGET;
+-	evt->current = et;
+-	err = _dom_event_target_dispatch(et, &((dom_node_internal *) et)->eti,
+-			evt, DOM_AT_TARGET, success);
+-	if (err != DOM_NO_ERR) {
+-		ret = err;
+-		goto cleanup;
+-	}
+-	if (evt->stop_now == true || evt->stop == true)
+-		goto cleanup;
+-
+-	/* Bubbling phase */
+-	evt->phase = DOM_BUBBLING_PHASE;
+-
+-	for (targetnr = 0; evt->bubble && targetnr < ntargets; ++targetnr) {
+-		dom_node_internal *node =
+-			(dom_node_internal *) targets[targetnr];
+-		err = _dom_event_target_dispatch(targets[targetnr],
+-				&node->eti, evt, DOM_BUBBLING_PHASE, success);
+-		if (err != DOM_NO_ERR) {
+-			ret = err;
+-			goto cleanup;
+-		}
+-		/* If the stopImmediatePropagation or stopPropagation is
+-		 * called, we should break */
+-		if (evt->stop_now == true || evt->stop == true)
+-			goto cleanup;
+-	}
+-
+-	if (dei->actions == NULL)
+-		goto cleanup;
+-
+-	if (dei->actions != NULL) {
+-		dom_default_action_phase phase = DOM_DEFAULT_ACTION_END;
+-		if (evt->prevent_default == true)
+-			phase = DOM_DEFAULT_ACTION_PREVENTED;
+-		dom_default_action_callback cb = dei->actions(
+-				evt->type, phase, &pw);
+-		if (cb != NULL) {
+-			cb(evt, pw);
+-		}
+-	}
+-
+-cleanup:
+-	if (evt->prevent_default == true) {
+-		*success = false;
+-	}
+-
+-	while (ntargets--) {
+-		dom_node_unref(targets[ntargets]);
+-	}
+-	if (targets != NULL) {
+-		free(targets);
+-	}
+-
+-	if (dei != NULL && dei->actions != NULL) {
+-		dom_default_action_callback cb = dei->actions(evt->type,
+-				DOM_DEFAULT_ACTION_FINISHED, &pw);
+-		if (cb != NULL) {
+-			cb(evt, pw);
+-		}
+-	}
+-
+-	return ret;
++	if (dei->actions) {
++		dom_default_action_callback cb = dei->actions(evt->type, DOM_DEFAULT_ACTION_STARTED, &pw);
++		if (cb) cb(evt, pw);
++	}
++	for (size_t i = size; observed && !evt->stop && !evt->stop_now && i > 0;) {
++		err = invoke_event_listener(evt, --i, DOM_CAPTURING_PHASE, success);
++		if (err) break;
++	}
++	for (size_t i = 0; !err && observed && !evt->stop && !evt->stop_now && i < size; ++i) {
++		if (!evt->bubble && path[i].node != path[i].adjusted_target) continue;
++		err = invoke_event_listener(evt, i, DOM_BUBBLING_PHASE, success);
++	}
++
++	/* Native default actions act on the original target (including links
++	 * in closed components). Script observers above saw only their own
++	 * retargeted view while they ran. */
++	evt->target = et;
++	evt->current = NULL;
++	evt->phase = 0;
++	if (dei->actions) {
++		dom_default_action_phase phase = evt->prevent_default ? DOM_DEFAULT_ACTION_PREVENTED : DOM_DEFAULT_ACTION_END;
++		dom_default_action_callback cb = dei->actions(evt->type, phase, &pw);
++		if (!err && cb) cb(evt, pw);
++		cb = dei->actions(evt->type, DOM_DEFAULT_ACTION_FINISHED, &pw);
++		if (cb) cb(evt, pw);
++	}
++	*success = !evt->prevent_default;
++	evt->target = clear_target ? NULL : (dom_event_target *)dom_node_ref(path[size-1].adjusted_target);
++	evt->stop = evt->stop_now = false;
++	evt->in_dispatch = false;
++	evt->path = NULL;
++	evt->path_length = 0;
++release:
++	for (size_t i = 0; i < size; ++i) dom_node_unref(path[i].node);
++	if (path != local) free(path);
++	return err;
+ }
+ 
+ dom_exception _dom_node_dispatch_node_change_event(dom_document *doc,
+--- a/src/events/event.c
++++ b/src/events/event.c
+@@ -7,6 +7,7 @@
+ 
+ #include <assert.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <time.h>
+ 
+ #include "events/event.h"
+@@ -54,6 +55,12 @@
+ 
+ 	evt->namespace = NULL;
+ 
++	evt->composed = false;
++	evt->invoking_capture = false;
++	evt->path = NULL;
++	evt->path_length = 0;
++	evt->target = evt->current = NULL;
++	evt->phase = 0;
+ 	evt->timestamp = 0;
+ 	evt->timestamp_pending = false;
+ 	evt->refcnt = 1;
+@@ -67,6 +74,7 @@
+ /* Finalise function */
+ void _dom_event_finalise(dom_event *evt)
+ {
++	dom_node_unref(evt->target);
+ 	if (evt->type != NULL)
+ 		dom_string_unref(evt->type);
+ 	if (evt->namespace != NULL)
+@@ -84,6 +92,60 @@
+ 	evt->in_dispatch = false;
+ }
+ 
++void dom_event_set_composed(dom_event *evt, bool composed)
++{
++	if (!evt->in_dispatch) evt->composed = composed;
++}
++
++bool dom_event_is_composed(dom_event *evt)
++{
++	return evt->composed;
++}
++
++bool dom_event_is_capturing(dom_event *evt)
++{
++	return evt->in_dispatch && evt->invoking_capture;
++}
++
++bool dom_event_immediate_propagation_stopped(dom_event *evt)
++{
++	return evt->stop_now;
++}
++
++dom_exception dom_event_composed_path(dom_event *evt, dom_event_target ***out, size_t *length)
++{
++	*out = NULL;
++	*length = 0;
++	if (!evt->path_length || !evt->current) return DOM_NO_ERR;
++	dom_event_target **result = malloc(evt->path_length * sizeof(*result));
++	if (!result) return DOM_NO_MEM_ERR;
++	/* Walk from the listener towards both ends of the frozen path. A
++	 * closed root hides its descendants from outside, except for nodes
++	 * projected from outside through a slot in that root. Levels are
++	 * relative to the listener, so its initial level is always zero. */
++	size_t first = evt->path_index;
++	int depth = 0, visible = 0;
++	for (size_t i = evt->path_index; i > 0;) {
++		struct dom_event_path_entry *e = &evt->path[--i];
++		if (e->closed_root) ++depth;
++		if (depth <= visible) result[--first] = (dom_event_target *)dom_node_ref(e->node);
++		if (e->closed_slot && --depth < visible) visible = depth;
++	}
++	size_t count = evt->path_index - first;
++	memmove(result, result + first, count * sizeof(*result));
++	result[count++] = (dom_event_target *)dom_node_ref(evt->current);
++	depth = visible = 0;
++	for (size_t i = evt->path_index + 1; i < evt->path_length; ++i) {
++		struct dom_event_path_entry *e = &evt->path[i];
++		if (e->closed_slot) ++depth;
++		if (depth <= visible) result[count++] = (dom_event_target *)dom_node_ref(e->node);
++		if (e->closed_root && --depth < visible) visible = depth;
++	}
++	*out = result;
++	*length = count;
++	return DOM_NO_ERR;
++}
++
+ void _dom_event_materialise_timestamp(dom_event *evt)
+ {
+ 	evt->timestamp = time(NULL);
+--- a/src/events/event.h
++++ b/src/events/event.h
+@@ -24,7 +24,16 @@
+ /**
+  * The Event Object
+  */
++struct dom_event_path_entry {
++	struct dom_node_internal *node;
++	struct dom_node_internal *adjusted_target;
++	bool closed_root, closed_slot;
++};
++
+ struct dom_event {
++	struct dom_event_path_entry *path; /* frozen during dispatch */
++	size_t path_length, path_index;
++	bool composed, invoking_capture;
+ 	dom_string *type;	/**< The type of the event */
+ 	dom_event_target *target;	/**< The event target */
+ 	dom_event_target *current; 	/**< The current event target */
+--- a/src/html/html_element.c
++++ b/src/html/html_element.c
+@@ -18,6 +18,7 @@
+ 
+ #include "core/node.h"
+ #include "core/doc_fragment.h"
++#include "events/dispatch.h"
+ #include "core/attr.h"
+ #include "core/document.h"
+ #include "utils/utils.h"
+@@ -691,3 +692,209 @@
+ fail:
+ 	return err;
+ }
++
++/* A host owns its root. The fragment's back-reference is weak, just like
++ * the back-reference used for host-inclusive template cycle checks. */
++static dom_node_internal *root_of(dom_node_internal *node)
++{
++	while (node && node->parent) node = node->parent;
++	return node;
++}
++
++dom_node_internal *_dom_shadow_host(dom_node_internal *root)
++{
++	if (!root || root->type != DOM_DOCUMENT_FRAGMENT_NODE) return NULL;
++	dom_node_internal *host = _dom_fragment_host((dom_document_fragment *)root);
++	return host && ((dom_element *)host)->shadow == (dom_document_fragment *)root ? host : NULL;
++}
++
++static bool ascii_name(dom_string *value, const char *lower)
++{
++	size_t n = strlen(lower);
++	if (!value || dom_string_byte_length(value) != n) return false;
++	const char *s = dom_string_data(value);
++	for (size_t i = 0; i < n; ++i) {
++		unsigned char c = s[i];
++		if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++		if (c != lower[i]) return false;
++	}
++	return true;
++}
++
++static bool html_node(dom_node_internal *node)
++{
++	return node && node->type == DOM_ELEMENT_NODE && node->namespace &&
++		!strcmp(dom_string_data(node->namespace), "http://www.w3.org/1999/xhtml");
++}
++
++static bool allowed_host(dom_node_internal *host)
++{
++	static const char *const names[] = {"article","aside","blockquote","body","div","footer",
++		"h1","h2","h3","h4","h5","h6","header","main","nav","p","section","span"};
++	static const char *const reserved[] = {"annotation-xml","color-profile","font-face",
++		"font-face-src","font-face-uri","font-face-format","font-face-name","missing-glyph"};
++	if (!html_node(host)) return false;
++	for (size_t i = 0; i < sizeof(names)/sizeof(*names); ++i)
++		if (ascii_name(host->name, names[i])) return true;
++	for (size_t i = 0; i < sizeof(reserved)/sizeof(*reserved); ++i)
++		if (ascii_name(host->name, reserved[i])) return false;
++	const char *name = dom_string_data(host->name);
++	/* libdom stores HTML tag names in ASCII uppercase. Its HTML DOM
++	 * getters expose the corresponding lowercase local name. */
++	return ((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z')) &&
++		strchr(name, '-') != NULL && strpbrk(name, "\t\n\f\r />") == NULL;
++}
++
++dom_exception dom_shadow_attach(dom_node *node, bool closed, dom_node **root)
++{
++	*root = NULL;
++	if (!allowed_host((dom_node_internal *)node)) return DOM_NOT_SUPPORTED_ERR;
++	dom_element *host = (dom_element *)node;
++	if (host->shadow) return DOM_NOT_SUPPORTED_ERR;
++	dom_exception err = dom_document_create_document_fragment(host->base.owner, &host->shadow);
++	if (err != DOM_NO_ERR) return err;
++	host->shadow_closed = closed;
++	_dom_fragment_set_host(host->shadow, &host->base);
++	*root = dom_node_ref(host->shadow);
++	host->base.owner->has_shadow_roots = true;
++	bool success;
++	_dom_dispatch_subtree_modified_event(host->base.owner, host, &success);
++	return DOM_NO_ERR;
++}
++
++static dom_node_internal *shadow_tree(dom_node_internal *host)
++{
++	return host && host->type == DOM_ELEMENT_NODE ?
++		(dom_node_internal *)((dom_element *)host)->shadow : NULL;
++}
++
++dom_exception dom_shadow_get_host(dom_node *root, dom_node **out)
++{
++	*out = dom_node_ref(_dom_shadow_host((dom_node_internal *)root));
++	return DOM_NO_ERR;
++}
++
++dom_exception dom_shadow_get_root(dom_node *host, bool include_closed, dom_node **out)
++{
++	dom_node_internal *root = shadow_tree((dom_node_internal *)host);
++	*out = root && (include_closed || !((dom_element *)host)->shadow_closed) ?
++		dom_node_ref(root) : NULL;
++	return DOM_NO_ERR;
++}
++
++dom_node *dom_shadow_containing_root(dom_node *node)
++{
++	dom_node_internal *n = (dom_node_internal *)node;
++	if (!n || !n->owner || !n->owner->has_shadow_roots) return NULL;
++	dom_node_internal *root = root_of(n);
++	return _dom_shadow_host(root) ? dom_node_ref(root) : NULL;
++}
++
++bool dom_shadow_is_slot(dom_node *node)
++{
++	dom_node_internal *n = (dom_node_internal *)node;
++	return html_node(n) && ascii_name(n->name, "slot");
++}
++
++static dom_exception slot_attribute(dom_node_internal *node, const char *attribute, dom_string **value)
++{
++	*value = NULL;
++	if (node->type != DOM_ELEMENT_NODE) return DOM_NO_ERR;
++	dom_string *key;
++	dom_exception err = dom_string_create_interned((const uint8_t *)attribute, strlen(attribute), &key);
++	if (err == DOM_NO_ERR) {
++		err = dom_element_get_attribute((dom_element *)node, key, value);
++		dom_string_unref(key);
++	}
++	return err;
++}
++
++static dom_node_internal *next_in_tree(dom_node_internal *n, const dom_node_internal *root)
++{
++	if (n->first_child) return n->first_child;
++	while (n != root && !n->next) n = n->parent;
++	return n == root ? NULL : n->next;
++}
++
++static bool same_slot_name(dom_string *a, dom_string *b)
++{
++	if (!a || !dom_string_byte_length(a)) return !b || !dom_string_byte_length(b);
++	return b && dom_string_isequal(a,b);
++}
++
++/* Only immediate element/text children of a shadow host are slotable.
++ * The first matching slot in tree order wins, including equal empty names. */
++static dom_exception assigned_slot(dom_node_internal *node, dom_node_internal **slot)
++{
++	*slot = NULL;
++	if (node->type != DOM_ELEMENT_NODE && node->type != DOM_TEXT_NODE) return DOM_NO_ERR;
++	dom_node_internal *root = shadow_tree(node->parent);
++	if (!root) return DOM_NO_ERR;
++	dom_string *wanted;
++	dom_exception err = slot_attribute(node, "slot", &wanted);
++	if (err != DOM_NO_ERR) return err;
++	for (dom_node_internal *n = root->first_child; n; n = next_in_tree(n, root)) {
++		if (!dom_shadow_is_slot((dom_node *)n)) continue;
++		dom_string *name;
++		err = slot_attribute(n, "name", &name);
++		if (err != DOM_NO_ERR) break;
++		bool match = same_slot_name(name, wanted);
++		dom_string_unref(name);
++		if (match) { *slot = n; break; }
++	}
++	dom_string_unref(wanted);
++	return err;
++}
++
++dom_exception dom_shadow_assigned_slot(dom_node *node, bool include_closed, dom_node **out)
++{
++	dom_node_internal *slot;
++	dom_exception err = assigned_slot((dom_node_internal *)node, &slot);
++	if (slot && !include_closed && ((dom_element *)((dom_node_internal *)node)->parent)->shadow_closed)
++		slot = NULL;
++	*out = dom_node_ref(slot);
++	return err;
++}
++
++dom_exception dom_shadow_next_assigned(dom_node *slot, dom_node *previous, dom_node **out)
++{
++	*out = NULL;
++	dom_node_internal *host = _dom_shadow_host(root_of((dom_node_internal *)slot));
++	if (!host) return DOM_NO_ERR;
++	for (dom_node_internal *n = previous ? ((dom_node_internal *)previous)->next : host->first_child;
++			n; n = n->next) {
++		dom_node_internal *match;
++		dom_exception err = assigned_slot(n, &match);
++		if (err != DOM_NO_ERR) return err;
++		if ((dom_node *)match == slot) { *out = dom_node_ref(n); break; }
++	}
++	return DOM_NO_ERR;
++}
++
++dom_exception dom_flat_parent(dom_node *node, dom_node **out)
++{
++	dom_node_internal *n = (dom_node_internal *)node;
++	dom_node_internal *host = _dom_shadow_host(n->parent);
++	if (host) { *out = dom_node_ref(host); return DOM_NO_ERR; }
++	if (shadow_tree(n->parent)) return dom_shadow_assigned_slot(node, true, out);
++	return dom_node_get_parent_node(node, out);
++}
++
++dom_exception dom_flat_first_child(dom_node *node, dom_node **out)
++{
++	dom_node_internal *root = shadow_tree((dom_node_internal *)node);
++	if (root) { *out = dom_node_ref(root->first_child); return DOM_NO_ERR; }
++	if (dom_shadow_is_slot(node)) {
++		dom_exception err = dom_shadow_next_assigned(node, NULL, out);
++		if (err != DOM_NO_ERR || *out) return err;
++	}
++	return dom_node_get_first_child(node, out);
++}
++
++dom_exception dom_flat_next_sibling(dom_node *node, dom_node **out)
++{
++	dom_node_internal *slot;
++	dom_exception err = assigned_slot((dom_node_internal *)node, &slot);
++	if (err != DOM_NO_ERR) return err;
++	return slot ? dom_shadow_next_assigned((dom_node *)slot, node, out) : dom_node_get_next_sibling(node, out);
++}
+--- a/src/html/html_element.h
++++ b/src/html/html_element.h
+@@ -25,6 +25,9 @@
+ 	dom_html_element_type type;
+ };
+ 
++/* Weak host for a shadow root; all other nodes return NULL. */
++dom_node_internal *_dom_shadow_host(dom_node_internal *node);
++
+ dom_exception dom_html_template_copy_content(dom_node_internal *source,
+ 		dom_node_internal *target, struct dom_document *destination);
+ 

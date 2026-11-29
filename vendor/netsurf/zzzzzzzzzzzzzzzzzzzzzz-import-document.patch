@@ -1,0 +1,31 @@
+--- a/content/handlers/javascript/duktape/Document.bnd
++++ b/content/handlers/javascript/duktape/Document.bnd
+@@ -258,6 +258,28 @@
+ 
+ 	dom_node_unref(newnode);
+ 
++	return 1;
++%}
++
++method Document::importNode()
++%{
++	if (!dukky_instanceof(ctx, 0, PROTO_NAME(NODE))) return DUK_RET_TYPE_ERROR;
++	bool deep = duk_get_top(ctx) > 1 && duk_to_boolean(ctx, 1);
++	duk_get_prop_string(ctx, 0, PRIVATE_MAGIC);
++	node_private_t *source = duk_get_pointer(ctx, -1);
++	duk_pop(ctx);
++	if (!source || !source->node) return DUK_RET_TYPE_ERROR;
++	dom_node *copy = NULL;
++	dom_exception err = dom_document_import_node((dom_document *)priv->parent.node, source->node, deep, &copy);
++	if (err != DOM_NO_ERR) {
++		duk_get_global_string(ctx, "DOMException");
++		duk_push_string(ctx, "Unable to import this node");
++		duk_push_string(ctx, err == DOM_NOT_SUPPORTED_ERR ? "NotSupportedError" : "InvalidStateError");
++		duk_new(ctx, 2);
++		return duk_throw(ctx);
++	}
++	dukky_push_node(ctx, copy);
++	dom_node_unref(copy);
+ 	return 1;
+ %}
+ 

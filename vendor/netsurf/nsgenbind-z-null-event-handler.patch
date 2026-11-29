@@ -1,0 +1,30 @@
+--- a/src/duk-libdom-generated.c
++++ b/src/duk-libdom-generated.c
+@@ -63,7 +63,8 @@
+                         "\t/* ... node */\n"
+                         "\tif (dukky_get_current_value_of_event_handler(ctx, name, et) == false) {\n"
+                         "\t\tdom_string_unref(name);\n"
+-                        "\t\treturn 0;\n"
++                        "\t\tduk_push_null(ctx);\n"
++                        "\t\treturn 1;\n"
+                         "\t}\n"
+                         "\tdom_string_unref(name);\n"
+                         "\t/* ... handler node */\n"
+@@ -245,6 +246,8 @@
+                 }
+ 
+                 outputf(outc,
++                        "\t/* LegacyTreatNonObjectAsNull event handler callbacks. */\n"
++                        "\tif (!duk_is_object(ctx, 0)) { duk_push_null(ctx); duk_replace(ctx, 0); }\n"
+                         "\t/* handlerfn */\n"
+                         "\tduk_push_this(ctx);\n"
+                         "\t/* handlerfn this */\n"
+@@ -256,7 +259,7 @@
+                         "\t/* handlerfn this handlers %s handlerfn */\n"
+                         "\tduk_put_prop(ctx, -3);\n"
+                         "\t/* handlerfn this handlers */\n"
+-                        "\tdukky_register_event_listener_for(ctx, et,\n"
++                        "\tif (!duk_is_null(ctx, 0)) dukky_register_event_listener_for(ctx, et,\n"
+                         "\t\tcorestring_dom_%s, false);\n"
+                         "\treturn 0;\n",
+                         atributee->name + 2,

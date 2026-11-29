@@ -1,0 +1,422 @@
+--- a/include/libcss/properties.h
++++ b/include/libcss/properties.h
+@@ -141,6 +141,8 @@
+ 	CSS_PROP_FILL_OPACITY			= 0x07c,
+ 	CSS_PROP_STROKE_OPACITY			= 0x07d,
+ 
++	CSS_PROP_CONTAINER_TYPE,
++	CSS_PROP_CONTAINER_NAME,
+ 	CSS_PROP_GRID_TEMPLATE_COLUMNS,
+ 	CSS_PROP_GRID_TEMPLATE_ROWS,
+ 	CSS_PROP_GRID_COLUMN_START,
+--- a/src/select/select_config.py
++++ b/src/select/select_config.py
+@@ -87,6 +87,8 @@
+     ('font_size', 4, 'length', 'CSS_FONT_SIZE_DIMENSION'),
+     ('height', 2, 'length', 'CSS_HEIGHT_SET'),
+     ('line_height', 2, 'length', None, None, None, 'get'),
++    ('container_type', 1, 'string'),
++    ('container_name', 1, 'string'),
+     ('grid_template_columns', 1, 'string'),
+     ('grid_template_rows', 1, 'string'),
+     ('grid_column_start', 1, 'string'),
+--- a/src/select/properties/properties.h
++++ b/src/select/properties/properties.h
+@@ -22,6 +22,8 @@
+   css_error css__compose_##pname (const css_computed_style *parent, const css_computed_style *child, css_computed_style *result); \
+   uint32_t destroy_##pname (void *bytecode)
+ 
++PROPERTY_FUNCS(container_type);
++PROPERTY_FUNCS(container_name);
+ PROPERTY_FUNCS(grid_template_columns);
+ PROPERTY_FUNCS(grid_template_rows);
+ PROPERTY_FUNCS(grid_column_start);
+--- a/src/select/dispatch.c
++++ b/src/select/dispatch.c
+@@ -523,6 +523,8 @@
+ 		PROPERTY_FUNCS(stroke_opacity),
+ 		1,
+ 	},
++	{ PROPERTY_FUNCS(container_type), 0 },
++	{ PROPERTY_FUNCS(container_name), 0 },
+ 	{ PROPERTY_FUNCS(grid_template_columns), 0 },
+ 	{ PROPERTY_FUNCS(grid_template_rows), 0 },
+ 	{ PROPERTY_FUNCS(grid_column_start), 0 },
+--- a/src/parse/properties/properties.h
++++ b/src/parse/properties/properties.h
+@@ -22,6 +22,9 @@
+ 
+ extern const css_prop_handler property_handlers[LAST_PROP + 1 - FIRST_PROP];
+ 
++css_error css__parse_container_type(css_language *c, const parserutils_vector *v, int32_t *ctx, css_style *result);
++css_error css__parse_container_name(css_language *c, const parserutils_vector *v, int32_t *ctx, css_style *result);
++css_error css__parse_container(css_language *c, const parserutils_vector *v, int32_t *ctx, css_style *result);
+ css_error css__parse_grid_template_columns(css_language *c, const parserutils_vector *v, int32_t *ctx, css_style *result);
+ css_error css__parse_grid_template_rows(css_language *c, const parserutils_vector *v, int32_t *ctx, css_style *result);
+ css_error css__parse_grid_column_start(css_language *c, const parserutils_vector *v, int32_t *ctx, css_style *result);
+--- a/src/parse/properties/properties.c
++++ b/src/parse/properties/properties.c
+@@ -160,6 +160,9 @@
+ 	css__parse_word_spacing,
+ 	css__parse_writing_mode,
+ 	css__parse_z_index,
++	css__parse_container_type,
++	css__parse_container_name,
++	css__parse_container,
+ 	css__parse_grid_template_columns,
+ 	css__parse_grid_template_rows,
+ 	css__parse_grid_column_start,
+--- a/src/parse/propstrings.c
++++ b/src/parse/propstrings.c
+@@ -233,6 +233,9 @@
+ 	SMAP("word-spacing"),
+ 	SMAP("writing-mode"),
+ 	SMAP("z-index"),
++	SMAP("container-type"),
++	SMAP("container-name"),
++	SMAP("container"),
+ 	SMAP("grid-template-columns"),
+ 	SMAP("grid-template-rows"),
+ 	SMAP("grid-column-start"),
+--- a/src/parse/important.c
++++ b/src/parse/important.c
+@@ -95,6 +95,8 @@
+ 		}
+ 		if (hasFlagValue(opv) == false) {
+ 			switch (op) {
++			case CSS_PROP_CONTAINER_TYPE:
++			case CSS_PROP_CONTAINER_NAME:
+ 			case CSS_PROP_GRID_TEMPLATE_COLUMNS:
+ 			case CSS_PROP_GRID_TEMPLATE_ROWS:
+ 			case CSS_PROP_GRID_COLUMN_START:
+--- a/src/select/computed.c
++++ b/src/select/computed.c
+@@ -187,6 +187,10 @@
+ 	if (style->i.list_style_image != NULL)
+ 		lwc_string_unref(style->i.list_style_image);
+ 
++	if (style->i.container_type != NULL)
++		lwc_string_unref(style->i.container_type);
++	if (style->i.container_name != NULL)
++		lwc_string_unref(style->i.container_name);
+ 	if (style->i.grid_template_columns != NULL)
+ 		lwc_string_unref(style->i.grid_template_columns);
+ 	if (style->i.grid_template_rows != NULL)
+--- a/src/parse/propstrings.h
++++ b/src/parse/propstrings.h
+@@ -69,6 +69,7 @@
+ 	VERTICAL_ALIGN, VISIBILITY, VOICE_FAMILY, VOLUME, WHITE_SPACE, WIDOWS,
+ 	WIDTH, WORD_SPACING, WRITING_MODE, Z_INDEX,
+ 
++	CONTAINER_TYPE, CONTAINER_NAME, CONTAINER,
+ 	GRID_TEMPLATE_COLUMNS, GRID_TEMPLATE_ROWS, GRID_COLUMN_START, GRID_COLUMN_END,
+ 	GRID_ROW_START, GRID_ROW_END, GRID_AUTO_ROWS, GRID_AUTO_COLUMNS,
+ 	GRID_TEMPLATE_AREAS, GRID_AUTO_FLOW, ROW_GAP, JUSTIFY_ITEMS, JUSTIFY_SELF,
+--- a/src/stylesheet.h
++++ b/src/stylesheet.h
+@@ -144,6 +144,8 @@
+ 
+ typedef struct css_rule_media {
+ 	css_rule base;
++	lwc_string *container_name;
++	unsigned container_axes; /* zero for ordinary conditional grouping rules */
+ 
+ 	css_mq_query *media;
+ 
+--- a/src/stylesheet.c
++++ b/src/stylesheet.c
+@@ -1168,6 +1168,7 @@
+ 		css_rule_media *media = (css_rule_media *) rule;
+ 		css_rule *c, *d;
+ 
++		if (media->container_name) lwc_string_unref(media->container_name);
+ 		if (media->media != NULL) {
+ 			css__mq_query_destroy(media->media);
+ 		}
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -476,6 +476,27 @@
+ }
+ 
+ 
++/* Compute required dimensions once, independently of any matching element. */
++static unsigned container_axes(const css_mq_cond *cond)
++{
++	unsigned axes = 0;
++	for (uint32_t i = 0; i < cond->nparts; i++) {
++		const css_mq_cond_or_feature *part = cond->parts[i];
++		if (part->type == CSS_MQ_COND) {
++			axes |= container_axes(part->data.cond);
++			continue;
++		}
++		const char *n = lwc_string_data(part->data.feat->name);
++		if (!strcmp(n, "width")) axes |= 1;
++		else if (!strcmp(n, "height")) axes |= 2;
++		else if (!strcmp(n, "orientation") || !strcmp(n, "aspect-ratio")) axes |= 3;
++		else if (!strcmp(n, "inline-size")) axes |= 4;
++		else if (!strcmp(n, "block-size")) axes |= 8;
++		else axes |= 16;
++	}
++	return axes;
++}
++
+ css_error handleStartAtRule(css_language *c, const parserutils_vector *vector)
+ {
+ 	parserutils_error perror;
+@@ -669,7 +690,11 @@
+ 		} else {
+ 			return CSS_INVALID;
+ 		}
+-	} else if (supports_word(atkeyword, "media") || supports_word(atkeyword, "supports")) {
++	} else if (supports_word(atkeyword, "media") || supports_word(atkeyword, "supports") ||
++			supports_word(atkeyword, "container")) {
++		bool container = supports_word(atkeyword, "container");
++		unsigned axes = 0;
++		lwc_string *name = NULL;
+ 		css_mq_query *media = NULL;
+ 		context_entry *parent = parserutils_stack_get_current(c->context);
+ 		css_rule *group = parent ? parent->data : NULL;
+@@ -684,7 +709,24 @@
+ 			media->type = CSS_MEDIA_ALL;
+ 			media->negate_type = !supported;
+ 		} else {
++			if (container) {
++				const css_token *first = supports_peek(vector, &ctx);
++				if (first && first->type == CSS_TOKEN_IDENT && !supports_word(first, "not")) {
++					if (supports_word(first, "none") || supports_word(first, "and") ||
++					    supports_word(first, "or")) return CSS_INVALID;
++					name = first->idata;
++					parserutils_vector_iterate(vector, &ctx);
++				}
++			}
+ 			error = css__mq_parse_media_list(c->strings, vector, &ctx, &media);
++			if (container && error == CSS_OK) {
++				if (media && !media->next && media->type == CSS_MEDIA_ALL && media->cond)
++					axes = container_axes(media->cond);
++				if (!axes || (axes & 16)) {
++					css__mq_query_destroy(media);
++					return CSS_INVALID;
++				}
++			}
+ 		}
+ 		if (error != CSS_OK)
+ 			return error;
+@@ -696,6 +738,8 @@
+ 			return error;
+ 		}
+ 
++		((css_rule_media *)rule)->container_name = name ? lwc_string_ref(name) : NULL;
++		((css_rule_media *)rule)->container_axes = axes;
+ 		error = css__stylesheet_rule_set_media(c->sheet, rule, media);
+ 		if (error != CSS_OK) {
+ 			css__stylesheet_rule_destroy(c->sheet, rule);
+@@ -887,7 +931,7 @@
+ 		int32_t pos = 0;
+ 		const css_token *first = vector ? supports_peek(vector, &pos) : NULL;
+ 		if (first && first->type == CSS_TOKEN_ATKEYWORD) {
+-			if (!supports_word(first, "supports") && !supports_word(first, "media"))
++			if (!supports_word(first, "supports") && !supports_word(first, "media") && !supports_word(first, "container"))
+ 				return CSS_INVALID;
+ 			return handleStartAtRule(c, vector);
+ 		}
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -148,6 +148,9 @@
+ 	 */
+ 	css_error (*get_libcss_node_data)(void *pw, void *node,
+ 			void **libcss_node_data);
++	/** Resolve the nearest eligible ancestor's content size in CSS pixels. */
++	bool (*container_size)(void *pw, void *node, lwc_string *name, unsigned axes,
++			css_fixed *width, css_fixed *height, bool *vertical);
+ } css_select_handler;
+ 
+ /**
+--- a/src/select/hash.h
++++ b/src/select/hash.h
+@@ -23,6 +23,8 @@
+ typedef struct css_selector_hash css_selector_hash;
+ 
+ struct css_hash_selection_requirments {
++	void *node, *pw;
++	bool (*container_size)(void *, void *, lwc_string *, unsigned, css_fixed *, css_fixed *, bool *);
+ 	css_qname qname;		/* Element name, or universal "*" */
+ 	lwc_string *class;		/* Name of class, or NULL */
+ 	lwc_string *id;			/* Name of id, or NULL */
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -240,8 +240,9 @@
+ 		else if (rule->type == CSS_RULE_MEDIA)
+ 			q = ((const css_rule_media *)rule)->media;
+ 		if (rule->type == CSS_RULE_IMPORT || rule->type == CSS_RULE_MEDIA) {
+-			bool old = mq__list_match(q, ou, om, &ctx->str);
+-			bool now = mq__list_match(q, nu, nm, &ctx->str);
++			bool container = rule->type == CSS_RULE_MEDIA && ((const css_rule_media *)rule)->container_axes;
++			bool old = container || mq__list_match(q, ou, om, &ctx->str);
++			bool now = container || mq__list_match(q, nu, nm, &ctx->str);
+ 			if (old != now) return true;
+ 			if (now && rule->type == CSS_RULE_MEDIA) {
+ 				const css_rule *child = ((const css_rule_media *)rule)->first_child;
+@@ -1950,7 +1951,7 @@
+ 		const css_select_strings *str)
+ {
+ 	if (mq_rule_good_for_media((const css_rule *) rule,
+-			state->unit_ctx, state->media, str)) {
++			state->unit_ctx, state->media, str, NULL)) {
+ 		bool correct_family = false;
+ 
+ 		if (lwc_string_isequal(
+@@ -2163,6 +2164,9 @@
+ 	css_error error;
+ 
+ 	/* Set up general selector chain requirments */
++	req.node = state->node;
++	req.pw = state->pw;
++	req.container_size = state->handler->container_size;
+ 	req.media = state->media;
+ 	req.unit_ctx = state->unit_ctx;
+ 	req.node_bloom = state->node_data->bloom;
+--- a/src/select/hash.c
++++ b/src/select/hash.c
+@@ -371,7 +371,7 @@
+ 						req->node_bloom) &&
+ 				    mq_rule_good_for_media(head->sel->rule,
+ 						req->unit_ctx, req->media,
+-						req->str)) {
++						req->str, req)) {
+ 					/* Found a match */
+ 					break;
+ 				}
+@@ -452,7 +452,7 @@
+ 							head->sel->rule,
+ 							req->unit_ctx,
+ 							req->media,
+-							req->str)) {
++							req->str, req)) {
+ 						/* Found a match */
+ 						break;
+ 					}
+@@ -534,7 +534,7 @@
+ 							head->sel->rule,
+ 							req->unit_ctx,
+ 							req->media,
+-							req->str)) {
++							req->str, req)) {
+ 						/* Found a match */
+ 						break;
+ 					}
+@@ -585,7 +585,7 @@
+ 					req->node_bloom) &&
+ 			    mq_rule_good_for_media(head->sel->rule,
+ 					req->unit_ctx, req->media,
+-					req->str)) {
++					req->str, req)) {
+ 				/* Found a match */
+ 				break;
+ 			}
+@@ -929,7 +929,7 @@
+ 						req->node_bloom) &&
+ 				    mq_rule_good_for_media(head->sel->rule,
+ 						req->unit_ctx, req->media,
+-						req->str)) {
++						req->str, req)) {
+ 					/* Found a match */
+ 					break;
+ 				}
+@@ -991,7 +991,7 @@
+ 							head->sel->rule,
+ 							req->unit_ctx,
+ 							req->media,
+-							req->str)) {
++							req->str, req)) {
+ 						/* Found a match */
+ 						break;
+ 					}
+@@ -1054,7 +1054,7 @@
+ 							head->sel->rule,
+ 							req->unit_ctx,
+ 							req->media,
+-							req->str)) {
++							req->str, req)) {
+ 						/* Found a match */
+ 						break;
+ 					}
+@@ -1098,7 +1098,7 @@
+ 					req->node_bloom) &&
+ 			    mq_rule_good_for_media(head->sel->rule,
+ 					req->unit_ctx, req->media,
+-					req->str)) {
++					req->str, req)) {
+ 				/* Found a match */
+ 				break;
+ 			}
+--- a/src/select/mq.h
++++ b/src/select/mq.h
+@@ -12,6 +12,7 @@
+ #include <libcss/math.h>
+ #include <strings.h>
+ #include "select/helpers.h"
++#include "select/hash.h"
+ #include "select/strings.h"
+ #include "select/unit.h"
+ 
+@@ -114,6 +115,13 @@
+ 		const css_select_strings *str)
+ {
+ 	bool match;
++	if (media->container_query) {
++		const char *n = lwc_string_data(feat->name);
++		if (!strcmp(n, "inline-size"))
++			return mq_match_length(feat, media->container_vertical ? media->height : media->width, unit_ctx);
++		if (!strcmp(n, "block-size"))
++			return mq_match_length(feat, media->container_vertical ? media->width : media->height, unit_ctx);
++	}
+ 	if (lwc_string_isequal(feat->name, str->width, &match) == lwc_error_ok && match)
+ 		return mq_match_length(feat, media->width, unit_ctx);
+ 	if (lwc_string_isequal(feat->name, str->height, &match) == lwc_error_ok && match)
+@@ -222,7 +230,8 @@
+ 		const css_rule *rule,
+ 		const css_unit_ctx *unit_ctx,
+ 		const css_media *media,
+-		const css_select_strings *str)
++		const css_select_strings *str,
++		const struct css_hash_selection_requirments *req)
+ {
+ 	bool applies = true;
+ 	const css_rule *ancestor = rule;
+@@ -231,13 +240,24 @@
+ 		const css_rule_media *m = (const css_rule_media *) ancestor;
+ 
+ 		if (ancestor->type == CSS_RULE_MEDIA) {
+-			applies = mq__list_match(m->media,
+-					unit_ctx, media, str);
++			css_media size;
++			const css_media *actual = media;
++			if (m->container_axes) {
++				size = *media;
++				size.container_query = true;
++				if (!req) goto parent_rule; /* A global font-face is not scoped to an element. */
++				if (!req->container_size ||
++				    !req->container_size(req->pw, req->node, m->container_name,
++					    m->container_axes, &size.width, &size.height, &size.container_vertical)) return false;
++				actual = &size;
++			}
++			applies = mq__list_match(m->media, unit_ctx, actual, str);
+ 			if (applies == false) {
+ 				break;
+ 			}
+ 		}
+ 
++parent_rule:
+ 		if (ancestor->ptype != CSS_RULE_PARENT_STYLESHEET) {
+ 			ancestor = ancestor->parent;
+ 		} else {
+--- a/include/libcss/types.h
++++ b/include/libcss/types.h
+@@ -203,6 +203,7 @@
+ typedef struct css_media {
+ 	/* Media type */
+ 	css_media_type        type;
++	bool container_query, container_vertical;
+ 
+ 	/* Viewport / page media features */
+ 	css_fixed             width;  /* In css pixels */

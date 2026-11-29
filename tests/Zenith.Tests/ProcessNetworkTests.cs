@@ -10,8 +10,8 @@ public sealed class ProcessNetworkTests
     private sealed class Connection : IProcessConnection
     {
         public bool Closed;
-        public bool BadRead, BadWrite;
-        public int Read(byte[] buffer) { if (BadRead) { return buffer.Length + 1; } buffer.AsSpan().Fill(42); return buffer.Length; }
+        public bool BadRead, BadWrite, Waiting;
+        public int Read(byte[] buffer) { if (Waiting) { return -11; } if (BadRead) { return buffer.Length + 1; } buffer.AsSpan().Fill(42); return buffer.Length; }
         public int Write(byte[] buffer) => BadWrite ? -1 : buffer.Length;
         public void Dispose() => Closed = true;
     }
@@ -32,7 +32,7 @@ public sealed class ProcessNetworkTests
         public string Status() => "network snapshot";
         public string Resolve(string host, string? server, int port) => "10.0.2.2";
         public long Echo(string host) => 7;
-        public IProcessConnection Connect(string host, int port, bool secure)
+        public IProcessConnection Connect(string host, int port, bool secure, bool parallelWeb)
         {
             Opens++;
             if (RefuseConnection) { throw new IOException("connection refused"); }
@@ -111,6 +111,33 @@ public sealed class ProcessNetworkTests
         Assert.Equal(-28, network.Connect("host", 443, true));
         Assert.True(network.ConnectWeb("host", 443, true, liveInteractive: true) > previous);
     }
+    [Fact]
+    public void ParallelWebStreamsOwnTheirBudgetsAndAdmissions()
+    {
+        var source = new Source();
+        using var network = new ProcessNetwork(source);
+        int Open(bool interactive = true) => network.ConnectWeb("site", 443, true, interactive, parallel: true);
+        Assert.Equal(-13, Open(false));
+        int first = Open();
+        Connection firstConnection = source.Connection;
+        int second = Open();
+        Assert.True(first > 0 && second > first);
+        Assert.Equal(-11, Open());
+        Assert.Equal(-16, network.ConnectWeb("site", 443, true, true));
+        firstConnection.Waiting = true;
+        byte[] bytes = new byte[ProcessNetwork.MaximumIo];
+        Assert.Equal(-11, network.Read(first, bytes));
+        Assert.Equal(bytes.Length, network.Read(second, bytes));
+        Assert.Equal(bytes.Length, network.Write(first, bytes));
+        Assert.Equal(-28, network.Write(first, new byte[1]));
+        Assert.Equal(bytes.Length, network.Write(second, bytes));
+        Assert.Equal(0, network.Close(first));
+        Assert.True(firstConnection.Closed);
+        Assert.False(source.Connection.Closed);
+        Assert.Equal(-9, network.Read(first, bytes));
+        Assert.True(Open() > second);
+    }
+
     [Fact]
     public void TeardownReleasesConnectionAndAbortsUncommittedDownload()
     {
@@ -223,8 +250,9 @@ public sealed class ProcessNetworkTests
         Assert.True(ProcessNetworkRequest.TryRead(Request(10, input: 1, length: 32, output: 2, capacity: 4096), out _));
         Assert.True(ProcessNetworkRequest.TryRead(Request(11, flags: 1, input: 1, length: 4, value: 443), out _));
         Assert.True(ProcessNetworkRequest.TryRead(Request(11, flags: 0, input: 1, length: 4, value: 80), out _));
+        Assert.True(ProcessNetworkRequest.TryRead(Request(12, flags: 1, input: 1, length: 4, value: 443), out _));
         foreach (byte[] malformed in new[] {
-            Request(0), Request(8), Request(8, flags: 1, input: 1, length: 4, value: 445),
+            Request(13), Request(12, flags: 3, input: 1, length: 4, value: 443), Request(0), Request(8), Request(8, flags: 1, input: 1, length: 4, value: 445),
             Request(9, output: 1, capacity: 65), Request(9, input: 1, length: 4, output: 1, capacity: 1),
             Request(10, output: 2, capacity: 5), Request(11, input: 1, length: 254, value: 80),
             Request(11, flags: 2, input: 1, length: 4, value: 443), Request(11, input: 1, length: 4, value: 65536),

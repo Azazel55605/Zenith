@@ -182,19 +182,21 @@ static void normalize_path(char *path) {
   path[w] = 0;
 }
 
+static struct http_workspace response_buffers;
+
 static int collect_headers(struct response *r, const struct fetch_options *o,
                            unsigned long size, unsigned long *pos) {
   while (*pos < size) {
     unsigned char c = wire[(*pos)++];
     if (!c || c >= 128)
       return failure("invalid HTTP header byte");
-    if (r->used >= sizeof(header) - 1)
+    if (r->used >= sizeof(response_buffers.header) - 1)
       return failure("HTTP header exceeds 8 KiB");
-    header[r->used++] = (char)c;
-    if (r->used >= 4 && header[r->used - 4] == '\r' &&
-        header[r->used - 3] == '\n' && header[r->used - 2] == '\r' &&
+    response_buffers.header[r->used++] = (char)c;
+    if (r->used >= 4 && response_buffers.header[r->used - 4] == '\r' &&
+        response_buffers.header[r->used - 3] == '\n' && response_buffers.header[r->used - 2] == '\r' &&
         c == '\n') {
-      if (parse_headers(r, o->head, o->follow))
+      if (parse_headers(r, &response_buffers, o->head, o->follow))
         return 1;
       if (r->status >= 200)
         return 0;
@@ -246,7 +248,7 @@ static int receive(long connection, const struct fetch_options *o,
       if (!r->status)
         continue;
       if (o->follow && redirect_status(r->status)) {
-        if (!redirect_location[0])
+        if (!response_buffers.redirect_location[0])
           return failure("redirect is missing Location");
         return 2;
       }
@@ -273,12 +275,12 @@ static int receive(long connection, const struct fetch_options *o,
       }
       if (o->head) {
         r->received = r->used;
-        return write_body(*sink, (const unsigned char *)head_copy, r->received);
+        return write_body(*sink, (const unsigned char *)response_buffers.head_copy, r->received);
       }
     }
     unsigned long count = (unsigned long)n - pos;
     if (r->chunked) {
-      if (chunks(r, wire + pos, count, o->limit, &count))
+      if (chunks(r, &response_buffers, wire + pos, count, o->limit, &count))
         return 1;
     } else if (count > r->expected - r->received)
       return failure("HTTP body exceeds declared length");
@@ -336,7 +338,7 @@ static int fetch(int argc, char **argv) {
     if (connection < 0)
       return service_error(connection);
     struct response r = {0};
-    redirect_location[0] = 0;
+    response_buffers.redirect_location[0] = 0;
     long sink = -1;
     int status = send_request(connection, &url, o.head);
     if (!status)
@@ -345,7 +347,7 @@ static int fetch(int argc, char **argv) {
       zenith_call(503, connection, 0, 0);
       if (hops >= 5)
         return failure("fetch redirect limit exceeded");
-      if (redirect(o.url, &url, redirect_location, next))
+      if (redirect(o.url, &url, response_buffers.redirect_location, next))
         return 1;
       int secure = url.secure;
       if (!parse_url(next, &url))

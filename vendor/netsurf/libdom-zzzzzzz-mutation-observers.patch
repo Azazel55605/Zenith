@@ -1,0 +1,133 @@
+--- a/include/dom/events/document_event.h
++++ b/include/dom/events/document_event.h
+@@ -88,6 +88,13 @@
+  * The embedding's default mutation actions must not need a creation timestamp.
+  * Events delivered to listeners and events created with createEvent retain it.
+  */
++struct dom_node;
++typedef void (*dom_mutation_observer_hook)(void *context, unsigned kind,
++        struct dom_node *target, struct dom_node *changed, dom_string *name,
++        dom_string *ns, dom_string *previous, bool removed);
++void dom_document_set_observer_hook(dom_document_event *doc, unsigned mask,
++        dom_mutation_observer_hook hook, void *context);
++
+ void dom_document_defer_unobserved_mutation_timestamps(dom_document_event *de);
+ 
+ dom_exception _dom_document_event_create_event(dom_document_event *de,
+--- a/src/events/document_event.h
++++ b/src/events/document_event.h
+@@ -39,6 +39,9 @@
+ 	dom_events_default_action_fetcher actions;
+ 			/**< The default action fetecher */
+ 	bool defer_unobserved_mutation_timestamps;
++        unsigned observer_mask;
++        dom_mutation_observer_hook observer;
++        void *observer_context;
+ 	void *actions_ctx; /**< The default action fetcher context */
+ 	struct lwc_string_s *event_types[DOM_EVENT_COUNT];
+ 			/**< Events type names */
+--- a/src/events/document_event.c
++++ b/src/events/document_event.c
+@@ -64,6 +64,9 @@
+ 	}
+ 
+ 	dei->defer_unobserved_mutation_timestamps = false;
++        dei->observer_mask = 0;
++        dei->observer = NULL;
++        dei->observer_context = NULL;
+ 	dei->actions = actions;
+ 	dei->actions_ctx = actions_ctx;
+ 
+@@ -85,6 +88,14 @@
+ 
+ /*-------------------------------------------------------------------------*/
+ /* Public API */
++void dom_document_set_observer_hook(dom_document_event *doc, unsigned mask,
++        dom_mutation_observer_hook hook, void *context)
++{
++        doc->dei.observer = hook;
++        doc->dei.observer_context = context;
++        doc->dei.observer_mask = mask;
++}
++
+ void dom_document_defer_unobserved_mutation_timestamps(dom_document_event *de)
+ {
+ 	de->dei.defer_unobserved_mutation_timestamps = true;
+--- a/src/events/dispatch.c
++++ b/src/events/dispatch.c
+@@ -137,6 +137,14 @@
+ 	dom_string *type = NULL;
+ 	dom_exception err;
+ 
++	if (doc->dei.observer_mask & 2) {
++                dom_string *ns = NULL;
++                if (related) dom_node_get_namespace((dom_node *)related, &ns);
++                doc->dei.observer(doc->dei.observer_context, 2, (dom_node *)et, NULL,
++                        attr_name, ns, prev, false);
++                dom_string_unref(ns);
++        }
++
+ 	err = dom_create_internal_mutation(doc, &evt);
+ 	if (err != DOM_NO_ERR)
+ 		return err;
+@@ -180,6 +188,10 @@
+ 	struct dom_mutation_event *evt;
+ 	dom_string *type = NULL;
+ 	dom_exception err;
++
++	if (doc->dei.observer_mask & 4)
++                doc->dei.observer(doc->dei.observer_context, 4, (dom_node *)et, NULL,
++                        NULL, NULL, prev, false);
+ 
+ 	err = dom_create_internal_mutation(doc, &evt);
+ 	if (err != DOM_NO_ERR)
+--- a/src/core/node.c
++++ b/src/core/node.c
+@@ -2074,6 +2074,15 @@
+ 	_dom_node_detach_range(node, node);
+ }
+ 
++static void observe_child(dom_node_internal *parent, dom_node_internal *node, bool removed)
++{
++        dom_document *doc = parent->type == DOM_DOCUMENT_NODE ? (dom_document *)parent : parent->owner;
++        if (doc && (doc->dei.observer_mask & 1) && parent->type != DOM_ATTRIBUTE_NODE &&
++                        node->type != DOM_ATTRIBUTE_NODE)
++                doc->dei.observer(doc->dei.observer_context, 1, (dom_node *)parent,
++                        (dom_node *)node, NULL, NULL, NULL, removed);
++}
++
+ /**
+  * Attach a range of nodes to the tree
+  *
+@@ -2111,6 +2120,7 @@
+ 
+ 	for (n = first; n != last->next; n = n->next) {
+ 		n->parent = parent;
++		observe_child(parent, n, false);
+ 		/* Dispatch a DOMNodeInserted event */
+ 		err = dom_node_dispatch_node_change_event(parent->owner, 
+ 				n, parent, DOM_MUTATION_ADDITION, &success);
+@@ -2155,6 +2165,7 @@
+ 
+ 	parent = first->parent;
+ 	for (n = first; n != last->next; n = n->next) {
++		observe_child(parent, n, true);
+ 		/* Dispatch a DOMNodeRemoval event */
+ 		err = dom_node_dispatch_node_change_event(n->owner, n,
+ 				n->parent, DOM_MUTATION_REMOVAL, &success);
+@@ -2200,6 +2211,7 @@
+ 		last = replacement;
+ 	}
+ 
++	observe_child(old->parent, old, true);
+ 	if (first == NULL) {
+ 		/* All we're doing is removing old */
+ 		if (old->previous == NULL) {
+@@ -2228,6 +2240,7 @@
+ 
+ 	for (n = first; n != NULL && n != last->next; n = n->next) {
+ 		n->parent = old->parent;
++		observe_child(old->parent, n, false);
+ 	}
+ 
+ 	old->previous = old->next = old->parent = NULL;

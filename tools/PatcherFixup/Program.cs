@@ -682,6 +682,8 @@ if (assembly.Name.Name == "Cosmos.Kernel.System")
     // appends. Bounded immutable snapshots/CAS remove that race without private UnsafeAccessor.
     var tcp = module.GetType("Cosmos.Kernel.System.Network.TCP.Tcp")
         ?? throw new InvalidOperationException("Cosmos TCP type changed");
+    changed |= NetworkBulkFixup.AdaptTimedWait(tcp,
+        transportSupport.MainModule.GetType("Zenith.Core.Network.Transport.TcpWait"));
     // 3.0.89 appends ACK-only payload but does not ACK it, exhausting the peer's
     // window on large responses. Route all nonempty payload through the ACK path.
     var established = tcp.Methods.Single(m => m.Name == "ProcessEstablished" && m.Parameters.Count == 1);

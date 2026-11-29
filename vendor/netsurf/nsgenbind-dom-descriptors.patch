@@ -1,0 +1,58 @@
+--- a/src/duk-libdom-interface.c
++++ b/src/duk-libdom-interface.c
+@@ -227,6 +227,17 @@
+ /**
+  * generate code that adds a method in a prototype
+  */
++static bool patchable_dom_prototype(const char *name)
++{
++        static const char *const names[] = {
++                "node", "element", "document", "html_document", "document_fragment",
++                "html_element", "html_anchor_element", "html_area_element", "character_data", "document_type"
++        };
++        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
++                if (strcmp(name, names[i]) == 0) return true;
++        return false;
++}
++
+ static int
+ output_add_method(struct opctx *outc,
+                   const char *class_name,
+@@ -247,13 +258,15 @@
+         outputf(outc,
+                 "\t\t     DUK_DEFPROP_HAVE_VALUE |\n");
+         outputf(outc,
+-                "\t\t     DUK_DEFPROP_HAVE_WRITABLE |\n");
++                "\t\t     DUK_DEFPROP_HAVE_WRITABLE | %s\n",
++                patchable_dom_prototype(class_name) ? "DUK_DEFPROP_WRITABLE |" : "");
+         outputf(outc,
+                 "\t\t     DUK_DEFPROP_HAVE_ENUMERABLE |\n");
+         outputf(outc,
+                 "\t\t     DUK_DEFPROP_ENUMERABLE |\n");
+         outputf(outc,
+-                "\t\t     DUK_DEFPROP_HAVE_CONFIGURABLE);\n");
++                "\t\t     DUK_DEFPROP_HAVE_CONFIGURABLE%s);\n",
++                patchable_dom_prototype(class_name) ? " | DUK_DEFPROP_CONFIGURABLE" : "");
+         outputf(outc,
+                 "\tduk_pop(ctx);\n\n");
+ 
+@@ -288,7 +301,8 @@
+         outputf(outc,
+                 "\t\tDUK_DEFPROP_HAVE_ENUMERABLE | DUK_DEFPROP_ENUMERABLE |\n");
+         outputf(outc,
+-                "\t\tDUK_DEFPROP_HAVE_CONFIGURABLE);\n");
++                "\t\tDUK_DEFPROP_HAVE_CONFIGURABLE%s);\n",
++                patchable_dom_prototype(class_name) ? " | DUK_DEFPROP_CONFIGURABLE" : "");
+         outputf(outc,
+                 "\tduk_pop(ctx);\n\n");
+ 
+@@ -319,7 +333,8 @@
+         outputf(outc,
+                 "\t\tDUK_DEFPROP_HAVE_ENUMERABLE | DUK_DEFPROP_ENUMERABLE |\n");
+         outputf(outc,
+-                "\t\tDUK_DEFPROP_HAVE_CONFIGURABLE);\n");
++                "\t\tDUK_DEFPROP_HAVE_CONFIGURABLE%s);\n",
++                patchable_dom_prototype(class_name) ? " | DUK_DEFPROP_CONFIGURABLE" : "");
+         outputf(outc,
+                 "\tduk_pop(ctx);\n\n");
+ 

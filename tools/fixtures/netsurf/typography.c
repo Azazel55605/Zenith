@@ -20,7 +20,8 @@ static void paint(const plot_font_style_t *style, const char *glyph, uint32_t pi
 
 static void check_glyphs(plot_font_style_t style)
 {
-    const char *const glyphs[] = {"Ü", "ü", "Ö", "ö", "ä", "ß", "©", "œ", "“", "”", "←", "→"};
+    const char *const glyphs[] = {"Ü", "ü", "Ö", "ö", "ä", "ß", "©", "œ", "“", "”", "←", "→",
+                                  "‐", "‑", "‹", "›"};
     const uint32_t blank[height][width] = {0};
     uint32_t question[height][width], sample[height][width];
     paint(&style, "?", question);

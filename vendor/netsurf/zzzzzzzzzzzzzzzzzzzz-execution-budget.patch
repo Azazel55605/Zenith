@@ -1,0 +1,82 @@
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -86,6 +86,7 @@
+ 	uint64_t exec_start_time;
+ 	unsigned budget_depth;
+ 	bool compiling_classic_script;
++        unsigned classic_execution_ms;
+ 	size_t allocated;
+ 	bool closed;
+ };
+@@ -871,9 +872,10 @@
+ enum { DOCUMENT_HEAP_LIMIT = 64 * 1024 * 1024, ALL_HEAPS_LIMIT = 72 * 1024 * 1024 };
+ static size_t all_allocated;
+ 
+-typedef union {
+-	size_t size;
+-	max_align_t alignment;
++/* The next byte must retain malloc alignment. Aligning the size field
++ * avoids charging the storage of a whole max_align_t for every JS object. */
++typedef struct {
++        _Alignas(max_align_t) size_t size;
+ } dukky_allocation;
+ 
+ static void *dukky_realloc_function(void *udata, void *ptr, duk_size_t size)
+@@ -1491,6 +1493,7 @@
+ {
+ #define JS_EXEC_TIMEOUT_MS 500
+ #define JS_CLASSIC_COMPILE_TIMEOUT_MS 30000
++#define JS_CLASSIC_EXECUTION_MAX_MS 15000
+ 	jsheap *heap = (jsheap *) udata;
+ 	uint64_t now;
+ 
+@@ -1501,7 +1504,8 @@
+ 	 * start time.
+ 	 */
+ 	return heap && heap->budget_depth != 0 && now - heap->exec_start_time >=
+-			(heap->compiling_classic_script ? JS_CLASSIC_COMPILE_TIMEOUT_MS : JS_EXEC_TIMEOUT_MS);
++			(heap->compiling_classic_script ? JS_CLASSIC_COMPILE_TIMEOUT_MS :
++                         heap->classic_execution_ms ? heap->classic_execution_ms : JS_EXEC_TIMEOUT_MS);
+ }
+ 
+ static void dukky_dump_error(duk_context *ctx)
+@@ -1663,6 +1667,13 @@
+ 	int result = duk_pcompile_lstring_filename(CTX, 0, (const char *)txt, txtlen);
+ 	if (top_level) {
+ 		heap->compiling_classic_script = false;
++                /* Applications often declare thousands of functions and elements
++                 * in a single bundle. Charge its initial synchronous evaluation
++                 * separately from short input, timer and promise callbacks. */
++                unsigned chunks = (unsigned)((txtlen + 512 * 1024 - 1) / (512 * 1024));
++                unsigned budget = chunks * JS_EXEC_TIMEOUT_MS;
++                heap->classic_execution_ms = budget < JS_CLASSIC_EXECUTION_MAX_MS ?
++                                budget : JS_CLASSIC_EXECUTION_MAX_MS;
+ 		(void)nsu_getmonotonic_ms(&heap->exec_start_time);
+ 	}
+ 	if (result != DUK_EXEC_SUCCESS) {
+@@ -1689,6 +1700,7 @@
+ handle_error:
+ 	dukky_dump_error(CTX);
+ out:
++        if (top_level) heap->classic_execution_ms = 0;
+ 	heap->budget_depth--;
+ 	dukky_leave_thread(thread);
+ 	return ret;
+--- a/content/handlers/javascript/duktape/duktape.c
++++ b/content/handlers/javascript/duktape/duktape.c
+@@ -92201,9 +92201,12 @@
+ 	for (;;) {
+ 		duk_small_int_t op;
+ 
+-		if (re_ctx->steps_count >= re_ctx->steps_limit ||
+-		    ((re_ctx->steps_count & 1023U) == 0 &&
+-		     DUK_USE_EXEC_TIMEOUT_CHECK(re_ctx->thr->heap->heap_udata))) {
++		if ((re_ctx->steps_count & 1023U) == 0 &&
++                    DUK_USE_EXEC_TIMEOUT_CHECK(re_ctx->thr->heap->heap_udata)) {
++                        DUK_ERROR_RANGE(re_ctx->thr, "script execution timeout");
++                        DUK_WO_NORETURN(return NULL;);
++                }
++                if (re_ctx->steps_count >= re_ctx->steps_limit) {
+ 			DUK_ERROR_RANGE(re_ctx->thr, DUK_STR_REGEXP_EXECUTOR_STEP_LIMIT);
+ 			DUK_WO_NORETURN(return NULL;);
+ 		}

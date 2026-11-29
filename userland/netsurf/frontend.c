@@ -3,6 +3,8 @@
  * (docs/components/BROWSER.md, docs/design/browser-concept.svg, stages B1-B4). One window holds up to 16 tabs:
  * the sidebar lists them and the active one fills the content inset (docs/components/BROWSER-TABS.md, T0-T4). */
 #include "frontend.h"
+#include "renderer-protocol.h"
+#include "../include/zenith_renderer.h"
 #include "../include/zenith_files.h"
 #include "../include/zenith_settings.h"
 #include "../ui/text.h"
@@ -17,6 +19,7 @@
 #include "content/content.h"
 #include "content/handlers/html/html.h"
 #include "netsurf/bitmap.h"
+#include "netsurf/browser.h"
 #include "netsurf/browser_window.h"
 #include "netsurf/clipboard.h"
 #include "netsurf/content.h"
@@ -64,6 +67,15 @@ enum { POPOVER_NONE, POPOVER_MENU, POPOVER_INFO, POPOVER_BACK, POPOVER_FORWARD, 
 /* One tab: the core's window for one browser_window, and everything that belongs to its page. */
 struct gui_window {
     struct browser_window *browser;
+    long endpoint;
+    bool renderer_failed, copy_requested, spawning, extra_foreground, handoff;
+    long spawn_after;
+    uint32_t presented_remote, copy_request;
+    char *copy_buffer;
+    unsigned copy_size, copy_received;
+    char chosen_file[R_URL];
+    struct renderer_state remote;
+    nsurl *remote_script;
     nsurl *script_scope;
     struct source_view source;
     struct zui_input address, find;
@@ -112,10 +124,25 @@ struct nebula_window {
     int closed_count, tab_scroll, drag_tab, drag_y;
     bool tab_dragging;
     uint32_t *page;
+    bool coordinator, renderer, render_visible;
+    uint32_t view_generation, child_document;
+    int render_w, render_h;
     int page_w, page_h;
     size_t page_capacity;
 };
 static struct nebula_window W = {.active = -1, .insert_at = -1, .drag_tab = -1, .menu_tab = -1};
+static void renderer_message(struct gui_window *, int op, int a, int b, const char *text);
+static void renderer_viewport(void);
+static bool renderer_start(struct gui_window *g, const char *url, bool chosen);
+static void renderer_stop(struct gui_window *g);
+static bool renderer_emit(int op, int a, int b, const char *text);
+static void renderer_copy(const char *data, size_t n);
+static void renderer_input(struct gui_window *g, const struct zenith_gui_event *e);
+static bool renderer_has_frame(struct gui_window *g, struct zui_rect page);
+static void renderer_pump(void);
+static int renderer_loop(void);
+static char history_titles[HISTORY_ROWS][128];
+static uint32_t history_generation;
 static uint32_t starting_pixels[START_W * START_H];
 static const float zoom_steps[] = {.5f, .67f, .8f, .9f, 1.f, 1.1f, 1.25f, 1.5f, 1.75f, 2.f, 2.5f, 3.f};
 
@@ -231,6 +258,8 @@ static struct zui_rect content_rect(void)
 /* The page: the inset below its toolbar row. */
 static struct zui_rect page_rect(void)
 {
+    if (W.renderer)
+        return (struct zui_rect){0, 0, W.render_w, W.render_h};
     struct zui_rect c = content_rect();
     int h = c.h - TOOLBAR;
     return (struct zui_rect){c.x, c.y + TOOLBAR, c.w > 1 ? c.w : 1, h > 1 ? h : 1};
@@ -243,6 +272,13 @@ static int viewport_height(const struct gui_window *g)
 static struct gui_window *active_tab(void)
 {
     return W.active >= 0 && W.active < W.count ? W.tabs[W.active] : NULL;
+}
+
+static void active_animation_frame(void)
+{
+    struct gui_window *g = active_tab();
+    if (g && g->browser && !W.coordinator && (!W.renderer || W.render_visible))
+        html_animation_frame(browser_window_get_content(g->browser));
 }
 
 /* Decisions use the content's canonical final URL, including on redirects.
@@ -287,6 +323,7 @@ static bool allow_page_scripts(nsurl *url)
 
 static nsurl *script_page(struct gui_window *g)
 {
+    if (g->endpoint) return g->remote_script;
     struct hlcache_handle *h = !g->loading && g->browser ? browser_window_get_content(g->browser) : NULL;
     if (!h || content_get_type(h) != CONTENT_HTML || content_get_status(h) != CONTENT_STATUS_DONE)
         return NULL;
@@ -376,6 +413,8 @@ static void suggest(struct gui_window *g)
 /* Use the committed top-level content. An internal error page can show the attempted remote URL. */
 static const char *profile_url(struct gui_window *g)
 {
+    if (g->endpoint)
+        return nebula_profile_accepts(g->remote.committed) ? g->remote.committed : NULL;
     struct hlcache_handle *h = g->browser ? browser_window_get_content(g->browser) : NULL;
     nsurl *url = h ? hlcache_handle_get_url(h) : NULL;
     if (!url) return NULL;
@@ -410,6 +449,7 @@ static struct gui_window *create_window(struct browser_window *bw, struct gui_wi
     }
     g->used = true;
     g->browser = bw;
+    g->extra_foreground = (flags & GW_CREATE_FOREGROUND) != 0;
     g->scale = 1.f;
     g->page_dirty = true;
     g->used_at = zui_motion_clock();
@@ -442,6 +482,7 @@ static void forget_tab(struct gui_window *g)
     int at = tab_index(g);
     if (at < 0)
         return;
+    if (g->remote_script) { nsurl_unref(g->remote_script); g->remote_script = NULL; }
     if (g->script_scope) {
         nsurl_unref(g->script_scope);
         g->script_scope = NULL;
@@ -534,7 +575,8 @@ static nserror event(struct gui_window *g, enum gui_window_event ev)
             g->find_missing = false;
         {
             const char *url = profile_url(g);
-            if (url) {
+            if (W.renderer) W.child_document++;
+            if (url && !W.renderer) {
                 nebula_profile_visit(&W.profile, url, browser_window_get_title(g->browser));
                 if (g->address_focus && is_active(g))
                     suggest(g);
@@ -580,10 +622,11 @@ static void reset_address(struct gui_window *g, const char *text)
 }
 static nserror set_url(struct gui_window *g, nsurl *url)
 {
-    if (is_active(g) && strcmp(g->current, nsurl_access(url)) && W.popover >= POPOVER_BACK &&
+    /* History.pushState may prune the forward list even at the same URL. */
+    if (is_active(g)) W.entry_count = 0;
+    if (is_active(g) && W.popover >= POPOVER_BACK &&
         W.popover != POPOVER_SUGGEST && W.popover != POPOVER_TAB) {
         W.popover = POPOVER_NONE;
-        W.entry_count = 0;
         repaint(g);
     }
     copy_text(g->current, sizeof(g->current), nsurl_access(url));
@@ -633,6 +676,10 @@ static void caret(struct gui_window *g, int x, int y, int height, const struct r
 /* Copying: the kernel keeps the clipboard; a window may set it but not read it back. */
 static void copy_to_clipboard(const char *text, size_t bytes)
 {
+    if (W.renderer) {
+        renderer_copy(text, bytes);
+        return;
+    }
     if (bytes && W.handle > 0)
         zenith_call(639, (unsigned long)W.handle, (unsigned long)text, bytes);
 }
@@ -674,6 +721,10 @@ static void search_state(bool active, void *p)
 }
 static void find(struct gui_window *g, bool backwards)
 {
+    if (g->endpoint) {
+        renderer_message(g, R_FIND, backwards, 0, g->find_text);
+        return;
+    }
     if (!g->find.length) {
         browser_window_search_clear(g->browser);
         g->find_missing = false;
@@ -687,7 +738,8 @@ static void close_find(struct gui_window *g)
     if (!g->find_open)
         return;
     g->find_open = g->find_focus = g->find_missing = false;
-    browser_window_search_clear(g->browser);
+    if (g->endpoint) renderer_message(g, R_FIND, 0, 0, "");
+    else if (g->browser) browser_window_search_clear(g->browser);
     repaint(g);
 }
 
@@ -742,6 +794,17 @@ static void download_error(struct gui_download_window *dw, const char *message)
     download_finished(dw);
 }
 
+static bool handoff_navigation(struct gui_window *g, const nsurl *url, bool post)
+{
+    if (!W.renderer || !W.count || W.tabs[0] == g) return false;
+    /* Forward exactly once before the engine starts the transfer. A POST
+     * cannot be replayed as a GET in another process. */
+    if (!g->handoff && !post)
+        renderer_emit(R_NEW_TAB, g->extra_foreground, 0, nsurl_access(url));
+    g->handoff = true;
+    return true;
+}
+
 static struct gui_window_table window_ops = {.create = create_window,
                                              .destroy = destroy_window,
                                              .invalidate = invalidate,
@@ -753,9 +816,13 @@ static struct gui_window_table window_ops = {.create = create_window,
                                              .set_url = set_url,
                                              .set_status = status,
                                              .allow_scripts = tab_allows_scripts,
+                                             .handoff_navigation = handoff_navigation,
                                              .place_caret = caret};
 static struct gui_misc_table misc_ops = {.schedule = schedule, .launch_url = launch_external};
-static struct gui_fetch_table fetch_ops = {.filetype = file_type, .get_resource_url = resource_url};
+static struct gui_fetch_table fetch_ops = {.filetype = file_type,
+                                          .get_resource_url = resource_url,
+                                          .document_cookies = zenith_document_cookies,
+                                          .set_document_cookie = zenith_document_set_cookie};
 static struct gui_clipboard_table clipboard_ops = {.get = clipboard_get, .set = clipboard_set};
 static struct gui_search_table search_ops = {.status = search_status,
                                              .hourglass = search_hourglass,
@@ -775,7 +842,7 @@ static struct netsurf_table operations = {.window = &window_ops,
 
 /* ---- What the address says ------------------------------------------------------------------------------ */
 
-enum { PAGE_INTERNAL, PAGE_LOCAL, PAGE_INSECURE, PAGE_SECURE, PAGE_UNVERIFIED, PAGE_MIXED };
+enum { PAGE_INTERNAL, PAGE_LOCAL, PAGE_INSECURE, PAGE_SECURE, PAGE_UNVERIFIED, PAGE_MIXED, PAGE_RENDERER_HTTPS };
 static int page_kind(const char *url)
 {
     if (!strncasecmp(url, "https://", 8))
@@ -815,6 +882,14 @@ static void address_parts(const char *url, const char **host, size_t *host_len, 
 static int displayed_kind(const struct gui_window *g)
 {
     int kind = page_kind(g->current);
+    if (g->endpoint && kind == PAGE_SECURE) {
+        if (g->remote.kind == PAGE_MIXED) return PAGE_MIXED;
+        if (g->remote.kind == PAGE_SECURE && *g->remote.committed &&
+            strcspn(g->remote.committed, "#") == strcspn(g->current, "#") &&
+            !strncmp(g->remote.committed, g->current, strcspn(g->current, "#")))
+            return PAGE_RENDERER_HTTPS;
+        return PAGE_UNVERIFIED;
+    }
     if (kind != PAGE_SECURE)
         return kind;
     struct hlcache_handle *content = g->browser ? browser_window_get_content(g->browser) : NULL;
@@ -833,8 +908,8 @@ static int displayed_kind(const struct gui_window *g)
 
 static const char *page_icon(int kind)
 {
-    if (kind == PAGE_UNVERIFIED || kind == PAGE_MIXED)
-        return "triangle-alert";
+    if (kind == PAGE_RENDERER_HTTPS) return "globe";
+    if (kind == PAGE_UNVERIFIED || kind == PAGE_MIXED) return "triangle-alert";
     return kind == PAGE_SECURE ? "lock" : kind == PAGE_INSECURE ? "lock-open" : kind == PAGE_LOCAL ? "file" : "globe";
 }
 
@@ -991,14 +1066,14 @@ static void draw_toolbar(struct gui_window *g)
     struct zui *u = &W.ui;
     struct zui_rect c = content_rect();
     zui_fill(u, (struct zui_rect){c.x, c.y + TOOLBAR - 1, c.w, 1}, u->theme.border);
-    bool live = g->browser != NULL;
+    bool live = g->browser || g->endpoint;
     /* The sidebar toggle: tinted while the sidebar shows, so its state reads at a glance. */
     if (!W.sidebar_hidden && !is_hovered(u, SIDEBAR_TOGGLE))
         zui_round_alpha(u, toolbar_button(TB_SIDEBAR), 8, u->theme.accent, 40);
     icon_button(u, SIDEBAR_TOGGLE, toolbar_button(TB_SIDEBAR), "panel-left", 1);
-    icon_button(u, BACK, toolbar_button(TB_BACK), "arrow-left", live && browser_window_history_back_available(g->browser));
-    icon_button(u, FORWARD, toolbar_button(TB_FORWARD), "arrow-right", live && browser_window_history_forward_available(g->browser));
-    icon_button(u, RELOAD, toolbar_button(TB_RELOAD), g->loading ? "x" : "rotate-cw", live);
+    icon_button(u, BACK, toolbar_button(TB_BACK), "arrow-left", live && (g->endpoint ? g->remote.back : browser_window_history_back_available(g->browser)));
+    icon_button(u, FORWARD, toolbar_button(TB_FORWARD), "arrow-right", live && (g->endpoint ? g->remote.forward : browser_window_history_forward_available(g->browser)));
+    icon_button(u, RELOAD, toolbar_button(TB_RELOAD), g->loading ? "x" : "rotate-cw", live || g->renderer_failed);
     draw_address(g);
     icon_button(u, MENU, menu_button(g), "ellipsis", 1);
     if (W.popover == POPOVER_MENU && !is_hovered(u, MENU))
@@ -1121,7 +1196,7 @@ static void draw_menu(struct gui_window *g)
     menu_row(u, MENU_INFO, (struct zui_rect){x + 6, y + 68, w - 12, 34}, page_icon(displayed_kind(g)), "Page info", NULL);
     menu_row(u, MENU_HOME, (struct zui_rect){x + 6, y + 102, w - 12, 34}, "star", "Bookmarks and history", "Alt+Home");
     menu_row(u, MENU_SOURCE, (struct zui_rect){x + 6, y + 136, w - 12, 34}, "code",
-             g->source.bytes ? "Return to page" : "View page source", "Ctrl+U");
+             (g->source.bytes || g->remote.source) ? "Return to page" : "View page source", "Ctrl+U");
     y += 5 * 34 + 4;
     divider(u, x + 10, y, w - 20);
     y += 5;
@@ -1141,6 +1216,30 @@ static void info_row(struct zui *u, int x, int y, int w, const char *icon, const
              strong ? &zui_label : &zui_body, strong ? u->theme.text : u->theme.secondary);
 }
 
+static const char *script_failure_name(enum html_script_failure cause)
+{
+    switch (cause) {
+    case HTML_SCRIPT_FAILURE_SYNTAX: return "SyntaxError";
+    case HTML_SCRIPT_FAILURE_TIMEOUT: return "Time limit";
+    case HTML_SCRIPT_FAILURE_SOURCE_SIZE: return "Source too large";
+    case HTML_SCRIPT_FAILURE_RESOURCE: return "Resource limit";
+    case HTML_SCRIPT_FAILURE_TYPE: return "TypeError";
+    case HTML_SCRIPT_FAILURE_REFERENCE: return "ReferenceError";
+    default: return "Other";
+    }
+}
+
+static const char *script_callback_name(enum html_script_callback callback)
+{
+    switch (callback) {
+    case HTML_SCRIPT_CALLBACK_SCRIPT: return "script";
+    case HTML_SCRIPT_CALLBACK_MICROTASK: return "microtask";
+    case HTML_SCRIPT_CALLBACK_ANIMATION: return "animation";
+    case HTML_SCRIPT_CALLBACK_MUTATION: return "mutation";
+    default: return "callback";
+    }
+}
+
 static void draw_info(struct gui_window *g)
 {
     struct zui *u = &W.ui;
@@ -1150,15 +1249,27 @@ static void draw_info(struct gui_window *g)
         x = u->width - 8 - w;
     if (x < 8)
         x = 8;
-    int rows = 3;
+    nsurl *url = script_page(g);
+    struct hlcache_handle *content = url && g->browser ? browser_window_get_content(g->browser) : NULL;
+    struct html_script_errors errors = content ? html_get_script_errors(content) : (struct html_script_errors){0};
+    if (g->endpoint) {
+        errors.compile = g->remote.compile_errors;
+        errors.runtime = g->remote.runtime_errors;
+        errors.last_compile = g->remote.last_compile;
+        errors.last_runtime = g->remote.last_runtime;
+        errors.runtime_callback = g->remote.runtime_callback;
+    }
+    bool show_errors = errors.compile || errors.runtime;
+    int rows = 3 + show_errors + (errors.last_compile != HTML_SCRIPT_FAILURE_NONE) +
+               (errors.last_runtime != HTML_SCRIPT_FAILURE_NONE);
     struct zui_rect r = {x, page_rect().y - 4, w, 16 + 64 + 13 + rows * 30 + 10 + 36 + 16};
     card(u, r);
     W.popover_rect = r;
     static const char *const titles[] = {"Built-in page", "Local file", "Not secure", "Secure connection",
-                                         "Unverified connection", "Mixed content"};
+                                         "Unverified connection", "Mixed content", "HTTPS address"};
     static const char *const lines[] = {"Part of Nebula", "Read from this computer",
                                         "Others on the network can read or change it", "Certificate checked by Zenith",
-                                        "No verified page at this address", "Some page content uses HTTP"};
+                                        "No verified page at this address", "Some page content uses HTTP", "Page connection reported by renderer"};
     int ix = x + 18, y = r.y + 16;
     zui_icon(u, page_icon(kind), ix, y + 2, 16, kind == PAGE_INSECURE ? ZUI_ICON_DISABLED : ZUI_ICON_TEXT);
     zui_text(u, ix + 28, y, titles[kind], strlen(titles[kind]), &zui_label, u->theme.text);
@@ -1176,15 +1287,37 @@ static void draw_info(struct gui_window *g)
     divider(u, x + 12, y, w - 24);
     y += 13;
     char used[32], zoom[16];
-    snprintf(used, sizeof(used), "%u", zenith_web_attempts());
+    snprintf(used, sizeof(used), "%u", g->endpoint ? g->remote.attempts : zenith_web_attempts());
     snprintf(zoom, sizeof(zoom), "%d %%", (int)(g->scale * 100 + .5f));
-    nsurl *url = script_page(g);
     const char *scripts = "Off";
-    if (url && html_page_restricts_scripts(browser_window_get_content(g->browser)))
-        scripts = "Blocked by page policy";
+    enum html_script_policy policy = content ? html_get_script_policy(content) : HTML_SCRIPT_POLICY_UNRESTRICTED;
+    if (g->endpoint) policy = g->remote.policy;
+    if (policy == HTML_SCRIPT_POLICY_TRUSTED_TYPES)
+        scripts = "Requires Trusted Types";
+    else if (policy == HTML_SCRIPT_POLICY_UNSUPPORTED)
+        scripts = "Unsupported site policy";
+    else if (policy == HTML_SCRIPT_POLICY_NONCE && tab_allows_scripts(g, url))
+        scripts = "Allowed by site nonce";
     else if (tab_allows_scripts(g, url))
         scripts = nsurl_get_scheme_type(url) == NSURL_SCHEME_FILE ? "On for this file" : "On for this origin";
     info_row(u, ix, y, w - 36, "code", "Scripts", scripts, false);
+    if (show_errors) {
+        char counts[48];
+        snprintf(counts, sizeof(counts), "%u compile, %u runtime", errors.compile, errors.runtime);
+        y += 30;
+        info_row(u, ix, y, w - 36, "code", "Script errors", counts, false);
+    }
+    if (errors.last_compile != HTML_SCRIPT_FAILURE_NONE) {
+        y += 30;
+        info_row(u, ix, y, w - 36, "code", "Last compile", script_failure_name(errors.last_compile), false);
+    }
+    if (errors.last_runtime != HTML_SCRIPT_FAILURE_NONE) {
+        char cause[48];
+        snprintf(cause, sizeof(cause), "%s (%s)", script_failure_name(errors.last_runtime),
+                 script_callback_name(errors.runtime_callback));
+        y += 30;
+        info_row(u, ix, y, w - 36, "code", "Last runtime", cause, false);
+    }
     info_row(u, ix, y + 30, w - 36, "globe", "Connection attempts", used, false);
     y += 60;
     info_row(u, ix, y, w - 36, "search", "Zoom", zoom, false);
@@ -1218,15 +1351,15 @@ static void draw_context_menu(struct gui_window *g)
             menu_row(u, ids[i], r, icons[i], labels[i], NULL);
         } else {
             int id = HISTORY_FIRST + i;
-            const char *title = browser_window_history_entry_get_title(W.entries[i]);
+            const char *title = g->endpoint ? history_titles[i] : browser_window_history_entry_get_title(W.entries[i]);
             zui_add(u, id, ZUI_BUTTON, r, "", 0, 1);
             if (is_hovered(u, id) || is_pressed(u, id))
                 zui_round(u, r, 6, mix(u->theme.raised, u->theme.accent, 56));
-            nsurl *url = browser_window_history_entry_get_url(W.entries[i]);
-            const char *label = title && *title ? title : nsurl_access(url);
+            nsurl *url = g->endpoint ? NULL : browser_window_history_entry_get_url(W.entries[i]);
+            const char *label = title && *title ? title : url ? nsurl_access(url) : "";
             fit(u, r.x + 10, r.y + (r.h - zui_body.height) / 2, label, strlen(label), r.w - 20,
                 &zui_body, u->theme.text);
-            nsurl_unref(url);
+            if (url) nsurl_unref(url);
         }
     }
 }
@@ -1474,6 +1607,8 @@ static void draw_tab_menu(void)
 /* The page renders into its own buffer only when the engine asks; every frame copies it into the inset. */
 static bool render_page(struct gui_window *g, struct zui_rect pr)
 {
+    if (g->endpoint)
+        return renderer_has_frame(g, pr);
     size_t need = (size_t)pr.w * pr.h;
     if (need > W.page_capacity) {
         uint32_t *grown = realloc(W.page, need * 4);
@@ -1551,8 +1686,14 @@ static bool draw(void)
     draw_toolbar(g);
     draw_progress(g, now);
     W.strip_at = now;
-    blit_page(pr);
-    if (!g->source.bytes && g->caret_height > 0 && !g->address_focus && !g->find_focus) {
+    if (!W.coordinator || renderer_has_frame(g, pr))
+        blit_page(pr);
+    else {
+        zui_fill(u, pr, u->theme.surface);
+        if (g->renderer_failed)
+            zui_text(u, pr.x + 18, pr.y + 24, g->status, strlen(g->status), &zui_body, u->theme.text);
+    }
+    if (!(g->source.bytes || g->remote.source) && g->caret_height > 0 && !g->address_focus && !g->find_focus) {
         zui_clip(u, pr);
         zui_fill(u, (struct zui_rect){pr.x + g->caret_x - g->sx, pr.y + g->caret_y - g->sy, 1, g->caret_height}, 0x303030);
         zui_clip(u, (struct zui_rect){0, 0, u->width, u->height});
@@ -1627,7 +1768,10 @@ static void open_address(struct gui_window *g, const char *text)
         W.popover = POPOVER_NONE;
         g->address_focus = false;
         g->select_address = false;
-        err = browser_window_navigate(g->browser, url, NULL, BW_NAVIGATE_HISTORY, NULL, NULL, NULL);
+        if (W.coordinator) {
+            if (!g->endpoint) renderer_start(g, nsurl_access(url), true);
+            else renderer_message(g, R_NAVIGATE, 1, 0, nsurl_access(url));
+        } else err = browser_window_navigate(g->browser, url, NULL, BW_NAVIGATE_HISTORY, NULL, NULL, NULL);
         nsurl_unref(url);
     }
     if (err != NSERROR_OK) {
@@ -1646,12 +1790,13 @@ static void set_zoom(struct gui_window *g, int direction)
     if (at < 0 || at >= count || zoom_steps[at] == g->scale)
         return;
     g->scale = zoom_steps[at];
-    browser_window_set_scale(g->browser, g->scale, true);
+    if (g->endpoint) renderer_message(g, R_ACTION, direction == 0 ? ZOOM_RESET : direction > 0 ? ZOOM_IN : ZOOM_OUT, 0, NULL);
+    else if (g->browser) browser_window_set_scale(g->browser, g->scale, true);
     repaint(g);
 }
 static void open_find(struct gui_window *g)
 {
-    if (g->source.bytes) {
+    if (g->source.bytes || g->remote.source) {
         note(g, "Return to the page to search it");
         return;
     }
@@ -1713,13 +1858,28 @@ static void relayout_all(void)
         }
         t->page_dirty = true;
     }
+    if (W.coordinator) renderer_viewport();
     W.ui.dirty = 1;
 }
 /* Past LIVE_TABS live pages, the least recently used background tab lets go of its page. */
 static void sleep_tab(struct gui_window *t)
 {
-    if (!t->browser || t == active_tab())
+    if (t == active_tab()) return;
+    if (t->endpoint) {
+        t->wake_sy = t->sy;
+        renderer_stop(t);
+        t->sleeping = true;
+        t->loading = false;
+        W.ui.dirty = 1;
         return;
+    }
+    if (!t->browser) {
+        t->spawning = false;
+        t->sleeping = true;
+        t->loading = false;
+        W.ui.dirty = 1;
+        return;
+    }
     t->wake_sy = t->sy;
     t->keep = true;
     t->loading = false;
@@ -1732,19 +1892,23 @@ static void enforce_live_limit(void)
         struct gui_window *oldest = NULL;
         for (int i = 0; i < W.count; i++) {
             struct gui_window *t = W.tabs[i];
-            if (!t->browser)
+            if (!t->browser && !t->endpoint && !t->spawning)
                 continue;
             live++;
             if (t != active_tab() && (!oldest || t->used_at < oldest->used_at))
                 oldest = t;
         }
-        if (live <= LIVE_TABS || !oldest)
+        if (live <= (W.coordinator ? RENDERER_COUNT : LIVE_TABS) || !oldest)
             return;
         sleep_tab(oldest);
     }
 }
 static void wake_tab(struct gui_window *t)
 {
+    if (W.coordinator) {
+        renderer_start(t, *t->current ? t->current : NEBULA_START_URL, false);
+        return;
+    }
     nsurl *url = NULL;
     if (t->browser || nsurl_create(*t->current ? t->current : NEBULA_START_URL, &url) != NSERROR_OK)
         return;
@@ -1775,11 +1939,16 @@ static void activate(int index)
     }
     show_title(t);
     enforce_live_limit();
+    if (W.coordinator) renderer_viewport();
     repaint(t);
 }
 /* Opens a tab at an address: after the active one, or after the tabs already opened from it in the background. */
 static struct gui_window *new_tab(const char *address, bool foreground, nsurl *referrer)
 {
+    if (W.renderer && W.count) {
+        renderer_emit(R_NEW_TAB, foreground, 0, address);
+        return NULL;
+    }
     if (W.count >= TABS_MAX) {
         note(active_tab(), "16 tabs are open: close one first");
         return NULL;
@@ -1791,7 +1960,16 @@ static struct gui_window *new_tab(const char *address, bool foreground, nsurl *r
     W.foreground = foreground || W.count == 0;
     struct gui_window *parent = active_tab();
     W.created = NULL;
-    nserror err = browser_window_create(BW_CREATE_HISTORY | (parent ? BW_CREATE_TAB : 0) | (foreground ? BW_CREATE_FOREGROUND : 0),
+    nserror err = NSERROR_OK;
+    if (W.coordinator) {
+        struct gui_window *tab = create_window(NULL, parent, foreground ? GW_CREATE_FOREGROUND : 0);
+        if (tab) {
+            copy_text(tab->current, sizeof(tab->current), nsurl_access(url));
+            reset_address(tab, tab->current);
+            tab->sleeping = true;
+            renderer_start(tab, tab->current, parent == NULL);
+        } else err = NSERROR_NOMEM;
+    } else err = browser_window_create(BW_CREATE_HISTORY | (parent ? BW_CREATE_TAB : 0) | (foreground ? BW_CREATE_FOREGROUND : 0),
                                         url, referrer, parent ? parent->browser : NULL, NULL);
     nsurl_unref(url);
     W.insert_at = -1;
@@ -1826,6 +2004,8 @@ static void close_tab(int index)
     remember_closed(t);
     if (W.popover && (W.popover != POPOVER_TAB || W.menu_tab == index))
         W.popover = POPOVER_NONE;
+    if (t->endpoint)
+        renderer_stop(t);
     if (t->card.ctx)
         download_finished((struct gui_download_window *)t);
     if (t->browser)
@@ -1876,7 +2056,8 @@ static void ui_action(struct gui_window *g, int id)
         /* The enumeration API exposes const entries; its navigation API takes the same entry as mutable. */
         struct history_entry *entry = (struct history_entry *)W.entries[id - HISTORY_FIRST];
         W.popover = POPOVER_NONE;
-        browser_window_history_go(g->browser, entry, false);
+        if (g->endpoint) renderer_message(g, R_HISTORY_GO, id - HISTORY_FIRST, 0, NULL);
+        else if (g->browser) browser_window_history_go(g->browser, entry, false);
         repaint(g);
         return;
     }
@@ -1928,8 +2109,8 @@ static void ui_action(struct gui_window *g, int id)
     case TAB_MENU_RELOAD:
         if (menu_tab >= 0 && menu_tab < W.count) {
             struct gui_window *t = W.tabs[menu_tab];
-            if (t->browser)
-                browser_window_reload(t->browser, false);
+            if (t->endpoint) renderer_message(t, R_ACTION, RELOAD, 0, NULL);
+            else if (t->browser) browser_window_reload(t->browser, false);
             else
                 activate(menu_tab);
         }
@@ -1955,14 +2136,21 @@ static void ui_action(struct gui_window *g, int id)
         reopen_closed();
         return;
     case BACK:
-        if (browser_window_history_back_available(g->browser))
+        if (g->endpoint) { renderer_message(g, R_ACTION, BACK, 0, NULL); break; }
+        if (g->browser && browser_window_history_back_available(g->browser))
             browser_window_history_back(g->browser, false);
         break;
     case FORWARD:
-        if (browser_window_history_forward_available(g->browser))
+        if (g->endpoint) { renderer_message(g, R_ACTION, FORWARD, 0, NULL); break; }
+        if (g->browser && browser_window_history_forward_available(g->browser))
             browser_window_history_forward(g->browser, false);
         break;
     case RELOAD:
+        if (W.coordinator) {
+            if (g->endpoint) renderer_message(g, R_ACTION, RELOAD, 0, NULL);
+            else if (renderer_start(g, g->current, false)) renderer_viewport();
+            break;
+        }
         if (g->loading)
             browser_window_stop(g->browser);
         else
@@ -1991,7 +2179,7 @@ static void ui_action(struct gui_window *g, int id)
             break;
         }
         bool add = !nebula_profile_bookmarked(&W.profile, url);
-        if (nebula_profile_set_bookmark(&W.profile, url, browser_window_get_title(g->browser), add))
+        if (nebula_profile_set_bookmark(&W.profile, url, g->endpoint ? g->title : browser_window_get_title(g->browser), add))
             note(g, add ? "Bookmark saved" : "Bookmark removed");
         else
             note(g, add && W.profile.bookmark_count >= NEBULA_BOOKMARKS ? "Bookmark list is full" : "Could not save bookmarks");
@@ -2006,7 +2194,8 @@ static void ui_action(struct gui_window *g, int id)
         open_find(g);
         break;
     case MENU_SOURCE:
-        toggle_source(g);
+        if (g->endpoint) renderer_message(g, R_ACTION, id, 0, NULL);
+        else toggle_source(g);
         break;
     case MENU_COPY:
     case INFO_COPY:
@@ -2023,9 +2212,13 @@ static void ui_action(struct gui_window *g, int id)
         if (tab_allows_scripts(g, url)) {
             nsurl_unref(g->script_scope);
             g->script_scope = NULL;
-            browser_window_revoke_scripts(g->browser);
+            if (g->browser) browser_window_revoke_scripts(g->browser);
         } else {
             allow_page_scripts(url);
+        }
+        if (g->endpoint) {
+            renderer_message(g, R_GRANT, 1, 0, g->script_scope ? nsurl_access(g->script_scope) : "");
+            break;
         }
         nserror err = browser_window_reload(g->browser, false);
         if (err != NSERROR_OK)
@@ -2033,7 +2226,8 @@ static void ui_action(struct gui_window *g, int id)
         break;
     }
     case LINK_OPEN:
-        if (W.context_link) {
+        if (g->endpoint && W.context_link) renderer_message(g, R_NAVIGATE, 0, 0, nsurl_access(W.context_link));
+        else if (W.context_link) {
             struct hlcache_handle *content = browser_window_get_content(g->browser);
             nserror err = browser_window_navigate(g->browser, W.context_link,
                 content ? hlcache_handle_get_url(content) : NULL, BW_NAVIGATE_HISTORY, NULL, NULL, NULL);
@@ -2120,7 +2314,7 @@ static void key(struct gui_window *g, const struct zenith_gui_event *e)
         return;
     }
     if ((ctrl && !alt && !shift && letter == 'u') ||
-        (g->source.bytes && !g->address_focus && e->extra == 1)) {
+        ((g->source.bytes || g->remote.source) && !g->address_focus && e->extra == 1)) {
         ui_action(g, MENU_SOURCE);
         return;
     }
@@ -2202,6 +2396,13 @@ static void key(struct gui_window *g, const struct zenith_gui_event *e)
     }
     if (e->extra == 1 && g->find_open) {
         close_find(g);
+        return;
+    }
+    if (W.coordinator) {
+        if (g->endpoint) {
+            g->copy_requested = ctrl && letter == 'c';
+            renderer_input(g, e);
+        }
         return;
     }
     if (e->extra == 1 && g->loading) {
@@ -2342,9 +2543,14 @@ static void secondary_press(struct gui_window *g, int x, int y)
     if (tab >= 0) {
         W.menu_tab = tab;
         W.popover = POPOVER_TAB;
+    } else if (g->endpoint && !on_chrome(g, x, y)) {
+        renderer_message(g, R_LINK, x - page_rect().x, y - page_rect().y, NULL);
     } else if (y < page_rect().y && !on_sidebar(x)) {
         struct zui_rect back = toolbar_button(TB_BACK), forward = toolbar_button(TB_FORWARD);
-        if (inside(back, x, y) && g->browser) {
+        if (g->endpoint && (inside(back, x, y) || inside(forward, x, y))) {
+            history_generation = W.view_generation;
+            renderer_message(g, R_HISTORY, inside(back, x, y) ? POPOVER_BACK : POPOVER_FORWARD, 0, NULL);
+        } else if (inside(back, x, y) && g->browser) {
             browser_window_history_enumerate_back(g->browser, collect_entry, g);
             if (W.entry_count) W.popover = POPOVER_BACK;
             W.menu_x = back.x;
@@ -2369,6 +2575,11 @@ static void middle_press(struct gui_window *g, int x, int y)
     int tab = tab_at(x, y);
     if (tab >= 0) {
         close_tab(tab);
+        return;
+    }
+    if (g->endpoint && !on_chrome(g, x, y)) {
+        struct zenith_gui_event e = {.type = Z_GUI_SECONDARY, .code = 3, .x = x, .y = y};
+        renderer_input(g, &e);
         return;
     }
     nsurl *link = g->source.bytes || on_chrome(g, x, y) ? NULL : link_at(g, x, y);
@@ -2476,6 +2687,16 @@ static void pointer(struct gui_window *g, const struct zenith_gui_event *e)
         }
         return;
     }
+    if (W.coordinator) {
+        if (e->type == Z_GUI_DOWN) {
+            reset_address(g, g->current);
+            g->address_focus = g->find_focus = g->select_address = false;
+            W.page_pressed = true;
+        }
+        if (e->type == Z_GUI_UP) W.page_pressed = false;
+        if (g->endpoint) renderer_input(g, e);
+        return;
+    }
     if (g->source.bytes) {
         if (e->type == Z_GUI_SCROLL) {
             source_scroll(&g->source, g->source.first - 3L * e->code, pr.h);
@@ -2529,6 +2750,8 @@ static void pointer(struct gui_window *g, const struct zenith_gui_event *e)
     }
 }
 
+#include "renderer-session.inc"
+
 int zenith_browser_run(const char *address)
 {
     zui_init(&W.ui, starting_pixels, START_W, START_H);
@@ -2548,6 +2771,9 @@ int zenith_browser_run(const char *address)
     }
     W.ui.hover_supported = zenith_gui_input(W.handle, 15) == 0 || zenith_gui_input(W.handle, 7) == 0 ||
                            zenith_gui_pointer_motion(W.handle) == 0;
+#ifdef __zenith__
+    W.coordinator = true;
+#endif
     struct gui_window *first = new_tab(address, true, NULL);
     if (!first || !active_tab()) {
         zenith_gui_close(W.handle);
@@ -2558,7 +2784,9 @@ int zenith_browser_run(const char *address)
     zenith_write(ready, sizeof(ready) - 1);
     int result = 0;
     while (!W.done) {
+        if (W.coordinator) renderer_pump();
         run_alarms();
+        active_animation_frame();
         struct gui_window *g = active_tab();
         if (W.done || !g)
             break;
@@ -2595,6 +2823,7 @@ int zenith_browser_run(const char *address)
             zui_event(&W.ui, &e);
             zui_apply_appearance(&W.ui);
             zui_apply_style(&W.ui);
+            if (W.coordinator) renderer_viewport();
             W.page_pressed = false;
             W.dragging = false;
             W.drag_tab = -1;
@@ -2609,11 +2838,11 @@ int zenith_browser_run(const char *address)
         nsurl_unref(W.context_link);
     while (W.count) {
         struct gui_window *t = W.tabs[W.count - 1];
-        if (t->browser)
-            browser_window_destroy(t->browser);
-        else
-            forget_tab(t);
+        if (t->endpoint) renderer_stop(t);
+        if (t->browser) browser_window_destroy(t->browser);
+        else forget_tab(t);
     }
+    free(incoming.pixels);
     free(W.page);
     zenith_gui_close(W.handle);
     return result;
@@ -2625,9 +2854,10 @@ int main(int argc, char **argv)
         puts("netsurf " ZENITH_BROWSER_VERSION " (Nebula, NetSurf 3.11)");
         return 0;
     }
+    W.renderer = argc == 2 && !strcmp(argv[1], "--renderer");
     bool opt_in = argc == 3 && !strcmp(argv[1], "--javascript");
     if ((argc > 2 && !opt_in) || (opt_in && (!*argv[2] || argv[2][0] == '-')) ||
-        (argc == 2 && argv[1][0] == '-')) {
+        (argc == 2 && argv[1][0] == '-' && !W.renderer)) {
         puts("netsurf [--javascript] [URL | /absolute/path.html]");
         return argc == 2 && !strcmp(argv[1], "--help") ? 0 : 2;
     }
@@ -2647,9 +2877,12 @@ int main(int argc, char **argv)
         puts("netsurf: browser initialization failed");
         goto done;
     }
+    /* At 100% zoom a CSS pixel occupies one logical window pixel. Zenith
+     * applies the desktop scale when it presents the native surface. */
+    browser_set_dpi(96);
     bitmap_fmt_t format = {.layout = BITMAP_LAYOUT_ARGB8888, .pma = false};
     bitmap_set_format(&format);
-    nebula_profile_load(&W.profile);
+    if (!W.renderer) nebula_profile_load(&W.profile);
     const char *address = opt_in ? argv[2] : argc == 2 ? argv[1] : NEBULA_START_URL;
     if (opt_in) {
         nsurl *url = NULL;
@@ -2663,7 +2896,7 @@ int main(int argc, char **argv)
         }
     }
     if (zenith_fetch_register() == NSERROR_OK && nebula_start_register(&W.profile, &W.ui.theme) == NSERROR_OK)
-        result = zenith_browser_run(address);
+        result = W.renderer ? renderer_loop() : zenith_browser_run(address);
 exit_core:
     if (W.initial_script_scope) {
         nsurl_unref(W.initial_script_scope);

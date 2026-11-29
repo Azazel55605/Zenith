@@ -1,0 +1,131 @@
+--- a/include/libcss/stylesheet.h
++++ b/include/libcss/stylesheet.h
+@@ -135,6 +135,12 @@
+ 	void *font_pw;
+ } css_stylesheet_params;
+ 
++/* CSS Conditional Rules feature queries. A NULL property tests a complete
++ * condition, including its implied-parentheses form. */
++css_error css_stylesheet_supports(css_stylesheet *sheet,
++        const char *property, size_t property_length,
++        const uint8_t *value, size_t length, bool *matches);
++
+ css_error css_stylesheet_create(const css_stylesheet_params *params,
+ 		css_stylesheet **stylesheet);
+ css_error css_stylesheet_destroy(css_stylesheet *sheet);
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -2070,12 +2070,90 @@
+     return err;
+ }
+ 
++struct css_supports_test {
++        css_language *language;
++        lwc_string *property;
++        bool matches;
++};
++
++static css_error supports_value(const parserutils_vector *tokens, void *pw)
++{
++        struct css_supports_test *test = pw;
++        int32_t pos = 0;
++        const css_token *name;
++        css_token property = {.type = CSS_TOKEN_IDENT, .idata = test->property};
++        if (test->property == NULL) {
++                bool supported = false;
++                css_error error = supports_condition(test->language, tokens, &pos, 0, &supported);
++                if (error != CSS_OK && error != CSS_INVALID) return error;
++                if (error == CSS_OK && !supports_peek(tokens, &pos) && supported) {
++                        test->matches = true;
++                        return CSS_OK;
++                }
++                /* The other valid single-argument form is a declaration. */
++                pos = 0;
++                name = supports_peek(tokens, &pos);
++                if (!name || name->type != CSS_TOKEN_IDENT) return CSS_OK;
++                pos++;
++                if (!tokenIsChar(supports_peek(tokens, &pos), ':')) return CSS_OK;
++                pos++;
++        } else {
++                name = &property;
++        }
++        consumeWhitespace(tokens, &pos);
++        unsigned depth = 0;
++        for (int32_t i = pos; ; i++) {
++                const css_token *t = parserutils_vector_peek(tokens, i);
++                if (!t) break;
++                if (t->type == CSS_TOKEN_FUNCTION || tokenIsChar(t, '(') ||
++                    tokenIsChar(t, '[') || tokenIsChar(t, '{')) depth++;
++                else if (tokenIsChar(t, ')') || tokenIsChar(t, ']') || tokenIsChar(t, '}')) {
++                        if (!depth) return CSS_OK;
++                        depth--;
++                } else if (!depth && (tokenIsChar(t, ';') ||
++                           (test->property != NULL && tokenIsChar(t, '!')))) return CSS_OK;
++        }
++        if (depth) return CSS_OK;
++        css_error error = parseProperty(test->language, name, tokens, &pos, NULL);
++        test->matches = error == CSS_OK;
++        return error == CSS_INVALID ? CSS_OK : error;
++}
++
++/* CSS Conditional Rules feature queries. A NULL property tests a complete
++ * condition, including its implied-parentheses form. */
++css_error css_stylesheet_supports(css_stylesheet *sheet,
++        const char *property, size_t property_length,
++        const uint8_t *value, size_t length, bool *matches)
++{
++        if (!sheet || !sheet->parser || !value || !matches) return CSS_BADPARM;
++        *matches = false;
++        if (length > 16384 || property_length > 16384) return CSS_OK;
++        struct css_supports_test test = {.language = sheet->parser_frontend};
++        if (property) {
++                if (!property_length) return CSS_OK;
++                /* CSSOM accepts a property name string. Leading whitespace,
++                 * escape sequences and declaration syntax are not parsed. */
++                for (size_t i = 0; i < property_length; i++) {
++                        uint8_t ch = (uint8_t)property[i];
++                        if (ch < 128 && ch != '-' && ch != '_' &&
++                            !(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') &&
++                            !(ch >= '0' && ch <= '9')) return CSS_OK;
++                }
++                if (lwc_intern_string(property, property_length, &test.property) != lwc_error_ok)
++                        return CSS_NOMEM;
++        }
++        css_error error = css__parser_read_tokens(sheet->parser, value, length, supports_value, &test);
++        if (test.property) lwc_string_unref(test.property);
++        *matches = test.matches;
++        return error;
++}
++
+ css_error css_stylesheet_parse_selectors(css_stylesheet *sheet, const uint8_t *text, size_t len)
+ {
+     if (!sheet || !text || !sheet->parser || sheet->rule_list) return CSS_BADPARM;
+     if (!len) return CSS_INVALID;
+     if (len > 16384) return CSS_NOMEM;
+-    return css__parser_read_selectors(sheet->parser, text, len, compile_query, sheet->parser_frontend);
++    return css__parser_read_tokens(sheet->parser, text, len, compile_query, sheet->parser_frontend);
+ }
+ 
+ css_error parseSelectorList(css_language *c, const parserutils_vector *vector,
+--- a/src/parse/parse.c
++++ b/src/parse/parse.c
+@@ -332,7 +332,7 @@
+  * \param parser  The parser to inform
+  * \return CSS_OK on success, appropriate error otherwise
+  */
+-css_error css__parser_read_selectors(css_parser *parser, const uint8_t *data, size_t len,
++css_error css__parser_read_tokens(css_parser *parser, const uint8_t *data, size_t len,
+         css_error (*consume)(const parserutils_vector *, void *), void *pw)
+ {
+     parserutils_error perr = parserutils_inputstream_append(parser->stream, data, len);
+--- a/src/parse/parse.h
++++ b/src/parse/parse.h
+@@ -70,7 +70,7 @@
+ 		css_parser_optparams *params);
+ 
+ /* Tokenize a complete selector list using the normal CSS lexer. */
+-css_error css__parser_read_selectors(css_parser *parser, const uint8_t *data, size_t len,
++css_error css__parser_read_tokens(css_parser *parser, const uint8_t *data, size_t len,
+         css_error (*consume)(const parserutils_vector *, void *), void *pw);
+ 
+ css_error css__parser_parse_chunk(css_parser *parser, const uint8_t *data,

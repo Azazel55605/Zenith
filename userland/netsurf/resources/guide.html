@@ -10,7 +10,8 @@
 <h2>JavaScript</h2>
 <p>New tabs start with scripting off. Open the browser menu and choose <strong>Allow JavaScript and reload</strong> to run classic scripts. For a local page the choice covers that file. For a website it covers pages with the same scheme, host and port in this tab. Choose <strong>Block JavaScript and reload</strong> to turn it off. Page info shows the current state.</p>
 <p>Try the <a href="javascript.html">click counter</a> with scripting off, then enable it and click twice. From a desktop terminal, <code>native run netsurf --javascript https://example.org/</code> starts a tab with scripting enabled for that origin.</p>
-<p>Nebula leaves scripts off on pages that enforce a Content Security Policy. JavaScript modules and web APIs such as <code>fetch()</code> are still under development.</p>
+<p>Websites can restrict which scripts run. Nebula checks supported script policies, including per-page tokens and Trusted Types. Open <strong>Page info</strong> if a page stays blank or a control fails to respond. It shows whether scripts were allowed, how many failed, and the cause of the last failure where known.</p>
+<p>Pages can load data from their own site with <code>fetch()</code> or <code>XMLHttpRequest</code>, and forms can send text with GET or URL-encoded POST. Cross-site data access is limited to simple GET requests that the responding server permits, without credentials. Closing a tab clears its cookies. Nebula also clears them when it puts an inactive tab to sleep. Some sites also need JavaScript modules or file uploads, which are still in development.</p>
 <h2>Keys</h2>
 <ul>
 <li>Ctrl+T: new tab; Ctrl+W: close the tab; Ctrl+Shift+T: reopen the last closed tab</li>

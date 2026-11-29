@@ -1,0 +1,50 @@
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -1031,20 +1031,37 @@
+ 		assert(0);
+ 	}
+ 
+-	/* fixed width takes priority */
+-	if (block->type != BOX_TABLE_CELL &&
+-	    (!lh__box_is_flex_item(block) || lh__box_is_grid(block->parent))) {
++	/* A flex item's automatic minimum can be smaller than its definite
++	 * preferred width, but cannot exceed that specified size. Its parent
++	 * also needs the preferred width when measuring nested flex boxes. */
++	bool flex_item = lh__box_is_flex_item(block) && !lh__box_is_grid(block->parent);
++	int preferred;
++	if (block->style != NULL && block->type != BOX_TABLE_CELL &&
++	    css_computed_width_px(block->style, &content->unit_len_ctx, -1,
++	                          &preferred) == CSS_WIDTH_SET) {
++		if (bs == CSS_BOX_SIZING_BORDER_BOX) {
++			layout_handle_box_sizing(&content->unit_len_ctx, block, 0, true, &preferred);
++		}
++		if (flex_item) {
++			css_fixed basis;
++			css_unit unit;
++			min = min(min, preferred);
++			/* The row flex algorithm uses max-content for an explicit
++			 * content basis, independently of the width property. */
++			if (!lh__flex_main_is_horizontal(block->parent) ||
++			    css_computed_flex_basis(block->style, &basis, &unit) != CSS_FLEX_BASIS_CONTENT) {
++				max = preferred;
++			}
++		} else {
++			min = max = preferred;
++		}
++	}
++
++	if (block->type != BOX_TABLE_CELL && !flex_item) {
+ 		enum css_max_width_e max_type;
+ 		enum css_min_width_e min_type;
+ 		int authored_min = 0;
+-
+ 		int val;
+-		if (css_computed_width_px(block->style, &content->unit_len_ctx, -1, &val) == CSS_WIDTH_SET) {
+-			if (bs == CSS_BOX_SIZING_BORDER_BOX)
+-				layout_handle_box_sizing(&content->unit_len_ctx, block, 0, true, &val);
+-			min = max = val;
+-		}
+-
+ 		min_type = css_computed_min_width_px(block->style, &content->unit_len_ctx, -1, &val);
+ 		if (min_type == CSS_MIN_WIDTH_SET) {
+ 			if (bs == CSS_BOX_SIZING_BORDER_BOX)

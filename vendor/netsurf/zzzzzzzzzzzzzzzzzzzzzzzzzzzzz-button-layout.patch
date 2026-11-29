@@ -1,0 +1,30 @@
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -853,9 +853,12 @@
+ 	box->flags |= IS_REPLACED;
+ 	gadget->box = box;
+ 
+-	box->type = BOX_INLINE_BLOCK;
+-
+-	/* Just render the contents */
++	/* HTML buttons can lay their children out in a flex or grid context.
++	 * Input buttons use a generated inline label instead. */
++	if (convert_children == NULL ||
++	    (box->type != BOX_FLEX && box->type != BOX_INLINE_FLEX)) {
++		box->type = BOX_INLINE_BLOCK;
++	}
+ 
+ 	return true;
+ }
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -1345,6 +1345,9 @@
+ 		return true;
+ 
+ 	if (box->style != NULL) {
++		css_fixed opacity;
++		if (css_computed_opacity(box->style, &opacity) == CSS_OPACITY_SET && opacity == 0)
++			return true;
+ 		overflow_x = css_computed_overflow_x(box->style);
+ 		overflow_y = css_computed_overflow_y(box->style);
+ 	}

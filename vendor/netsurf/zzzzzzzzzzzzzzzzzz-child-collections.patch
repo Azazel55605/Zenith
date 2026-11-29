@@ -1,0 +1,187 @@
+--- a/content/handlers/javascript/duktape/netsurf.bnd
++++ b/content/handlers/javascript/duktape/netsurf.bnd
+@@ -226,6 +226,55 @@
+ 	return 1;
+ %}
+ 
++getter Document::children()
++%{
++	return dukky_child_collection(ctx, ((node_private_t *)priv)->node);
++%}
++
++getter Element::children()
++%{
++	return dukky_child_collection(ctx, ((node_private_t *)priv)->node);
++%}
++
++getter DocumentFragment::children()
++%{
++	return dukky_child_collection(ctx, ((node_private_t *)priv)->node);
++%}
++
++getter DocumentFragment::firstElementChild()
++%{
++	return dukky_edge_child(ctx, ((node_private_t *)priv)->node, false);
++%}
++
++getter DocumentFragment::lastElementChild()
++%{
++	return dukky_edge_child(ctx, ((node_private_t *)priv)->node, true);
++%}
++
++getter DocumentFragment::childElementCount()
++%{
++	dukky_child_collection(ctx, ((node_private_t *)priv)->node);
++	duk_get_prop_string(ctx, -1, "length");
++	return 1;
++%}
++
++getter Document::firstElementChild()
++%{
++	return dukky_edge_child(ctx, ((node_private_t *)priv)->node, false);
++%}
++
++getter Document::lastElementChild()
++%{
++	return dukky_edge_child(ctx, ((node_private_t *)priv)->node, true);
++%}
++
++getter Document::childElementCount()
++%{
++	dukky_child_collection(ctx, ((node_private_t *)priv)->node);
++	duk_get_prop_string(ctx, -1, "length");
++	return 1;
++%}
++
+ method DocumentFragment::querySelector()
+ %{
+ 	return dukky_dom_query(ctx, ((node_private_t *)priv)->node, DUKKY_FIRST);
+--- a/content/handlers/javascript/duktape/generics.js
++++ b/content/handlers/javascript/duktape/generics.js
+@@ -26,6 +26,23 @@
+ 		}
+ 	    },
+ 	});
++    },
++    makeCollectionProxy: function(inner) {
++        function index(key) {
++            return (typeof key === "number" || typeof key === "string") &&
++                (key >>> 0) < 0xffffffff && String(key >>> 0) === String(key);
++        }
++        return new Proxy(inner, {
++            get: function(target, key) {
++                if (index(key)) return target.item(+key) || undefined;
++                if (key in target || typeof key !== "string") return target[key];
++                return target.namedItem(key) || undefined;
++            },
++            has: function(target, key) {
++                if (index(key)) return +key < target.length;
++                return key in target || (typeof key === "string" && !!target.namedItem(key));
++            }
++        });
+     },
+     /* The make-proxy call for nodemap-type objects */
+     makeNodeMapProxy: function(inner) {
+--- a/content/handlers/javascript/duktape/dukky.h
++++ b/content/handlers/javascript/duktape/dukky.h
+@@ -51,1 +51,3 @@
++duk_ret_t dukky_edge_child(duk_context *ctx, dom_node *parent, bool last);
++duk_ret_t dukky_child_collection(duk_context *ctx, dom_node *parent);
+ duk_ret_t dukky_dom_query(duk_context *ctx, dom_node *root, enum dukky_query method);
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -572,6 +572,48 @@
+ static bool dukky_surrogate(const uint8_t *s, size_t n)
+ {
+ 	return n >= 3 && s[0] == 0xed && (s[1] & 0xe0) == 0xa0 && (s[2] & 0xc0) == 0x80;
++}
++
++duk_ret_t dukky_edge_child(duk_context *ctx, dom_node *parent, bool last)
++{
++	dom_node *node = NULL;
++	dom_exception err = last ? dom_node_get_last_child(parent, &node) :
++			dom_node_get_first_child(parent, &node);
++	while (err == DOM_NO_ERR && node) {
++		dom_node_type type;
++		err = dom_node_get_node_type(node, &type);
++		if (err != DOM_NO_ERR || type == DOM_ELEMENT_NODE)
++			break;
++		dom_node *next = NULL;
++		err = last ? dom_node_get_previous_sibling(node, &next) :
++				dom_node_get_next_sibling(node, &next);
++		dom_node_unref(node);
++		node = next;
++	}
++	dukky_push_node(ctx, node);
++	dom_node_unref(node);
++	return 1;
++}
++
++duk_ret_t dukky_child_collection(duk_context *ctx, dom_node *parent)
++{
++	dom_html_collection *list = NULL;
++	duk_set_top(ctx, 0);
++	duk_push_this(ctx);
++	if (duk_get_prop_string(ctx, 0, MAGIC(elementChildren)))
++		return 1;
++	duk_pop(ctx);
++	if (dom_html_collection_children(parent, &list) != DOM_NO_ERR)
++		return duk_error(ctx, DUK_ERR_ERROR, "Unable to create HTMLCollection");
++	dukky_push_generics(ctx, "makeCollectionProxy");
++	duk_push_pointer(ctx, list);
++	duk_ret_t result = dukky_create_object(ctx, PROTO_NAME(HTMLCOLLECTION), 1);
++	dom_html_collection_unref(list);
++	if (result != DUK_EXEC_SUCCESS || dukky_pcall(ctx, 1, false) != 0)
++		return duk_throw(ctx);
++	duk_dup(ctx, -1);
++	duk_put_prop_string(ctx, 0, MAGIC(elementChildren));
++	return 1;
+ }
+ 
+ duk_ret_t dukky_dom_query(duk_context *ctx, dom_node *root, enum dukky_query method)
+--- a/content/handlers/javascript/duktape/HTMLCollection.bnd
++++ b/content/handlers/javascript/duktape/HTMLCollection.bnd
+@@ -22,3 +22,43 @@
+ %{
+ 	dom_html_collection_unref(priv->coll);
+ %}
++
++getter HTMLCollection::length()
++%{
++	uint32_t length;
++	if (dom_html_collection_get_length(priv->coll, &length) != DOM_NO_ERR)
++		return duk_error(ctx, DUK_ERR_ERROR, "HTMLCollection length");
++	duk_push_uint(ctx, length);
++	return 1;
++%}
++
++method HTMLCollection::item()
++%{
++	dom_node *node = NULL;
++	if (dom_html_collection_item(priv->coll, duk_to_uint32(ctx, 0), &node) != DOM_NO_ERR)
++		return duk_error(ctx, DUK_ERR_ERROR, "HTMLCollection item");
++	dukky_push_node(ctx, node);
++	dom_node_unref(node);
++	return 1;
++%}
++
++method HTMLCollection::namedItem()
++%{
++	dom_string *key = NULL;
++	dom_node *node = NULL;
++	duk_size_t length;
++	const char *name = dukky_utf8_argument(ctx, 0, &length);
++	if (length == 0) {
++		duk_push_null(ctx);
++		return 1;
++	}
++	dom_exception err = dom_string_create((const uint8_t *)name, length, &key);
++	if (err == DOM_NO_ERR)
++		err = dom_html_collection_named_item(priv->coll, key, &node);
++	dom_string_unref(key);
++	if (err != DOM_NO_ERR)
++		return duk_error(ctx, DUK_ERR_ERROR, "HTMLCollection namedItem");
++	dukky_push_node(ctx, node);
++	dom_node_unref(node);
++	return 1;
++%}

@@ -1,0 +1,74 @@
+--- a/src/events/document_event.h
++++ b/src/events/document_event.h
+@@ -40,6 +40,7 @@
+ 			/**< The default action fetecher */
+ 	bool defer_unobserved_mutation_timestamps;
+         struct dom_node *window_target;
++        uint64_t registry_revision;
+         unsigned observer_mask;
+         dom_mutation_observer_hook observer;
+         void *observer_context;
+--- a/src/events/document_event.c
++++ b/src/events/document_event.c
+@@ -65,6 +65,7 @@
+ 
+ 	dei->defer_unobserved_mutation_timestamps = false;
+         dei->window_target = NULL;
++        dei->registry_revision = 0;
+         dei->observer_mask = 0;
+         dei->observer = NULL;
+         dei->observer_context = NULL;
+@@ -92,6 +93,11 @@
+ void dom_document_set_window_target(dom_document_event *doc, struct dom_node *target)
+ {
+ 	doc->dei.window_target = target;
++}
++
++uint64_t dom_document_registry_revision(dom_document_event *doc)
++{
++        return doc->dei.registry_revision;
+ }
+ 
+ void dom_document_set_observer_hook(dom_document_event *doc, unsigned mask,
+--- a/include/dom/events/document_event.h
++++ b/include/dom/events/document_event.h
+@@ -94,6 +94,8 @@
+         dom_string *ns, dom_string *previous, bool removed);
+ /* The embedding owns the event-only Window target and detaches it at teardown. */
+ void dom_document_set_window_target(dom_document_event *doc, struct dom_node *target);
++/* Changes that can affect custom element registrations and HTML imports. */
++uint64_t dom_document_registry_revision(dom_document_event *doc);
+ void dom_document_set_observer_hook(dom_document_event *doc, unsigned mask,
+         dom_mutation_observer_hook hook, void *context);
+ 
+--- a/src/core/node.c
++++ b/src/core/node.c
+@@ -2081,6 +2081,8 @@
+ static void observe_child(dom_node_internal *parent, dom_node_internal *node, bool removed)
+ {
+         dom_document *doc = parent->type == DOM_DOCUMENT_NODE ? (dom_document *)parent : parent->owner;
++        if (doc && node->type == DOM_ELEMENT_NODE)
++                doc->dei.registry_revision++;
+         if (doc && (doc->dei.observer_mask & 1) && parent->type != DOM_ATTRIBUTE_NODE &&
+                         node->type != DOM_ATTRIBUTE_NODE)
+                 doc->dei.observer(doc->dei.observer_context, 1, (dom_node *)parent,
+--- a/src/events/dispatch.c
++++ b/src/events/dispatch.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <assert.h>
++#include <string.h>
+ 
+ #include "core/document.h"
+ #include "events/dispatch.h"
+@@ -137,6 +138,9 @@
+ 	dom_string *type = NULL;
+ 	dom_exception err;
+ 
++	if (attr_name && dom_string_byte_length(attr_name) == 3 &&
++			memcmp(dom_string_data(attr_name), "rel", 3) == 0)
++		doc->dei.registry_revision++;
+ 	if (doc->dei.observer_mask & 2) {
+                 dom_string *ns = NULL;
+                 if (related) dom_node_get_namespace((dom_node *)related, &ns);

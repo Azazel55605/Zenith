@@ -1,0 +1,27 @@
+--- a/include/netsurf/window.h
++++ b/include/netsurf/window.h
+@@ -379,6 +379,10 @@
+ 
+ 	/** Query the owning tab before parsing a top-level HTML document. */
+ 	bool (*allow_scripts)(struct gui_window *gw, const struct nsurl *url);
++
++	/** The frontend may host a newly requested tab in a separate renderer.
++	 * It takes ownership of forwarding (or declining) the navigation. */
++	bool (*handoff_navigation)(struct gui_window *gw, const struct nsurl *url, bool post);
+ };
+ 
+ #endif
+--- a/desktop/browser_window.c
++++ b/desktop/browser_window.c
+@@ -3312,6 +3312,11 @@
+ 	assert(bw);
+ 	assert(url);
+ 
++	if (bw->window && guit->window->handoff_navigation &&
++	    guit->window->handoff_navigation(bw->window, url, fetch_is_post)) {
++		return NSERROR_OK;
++	}
++
+ 	NSLOG(netsurf, INFO, "bw %p, url %s", bw, nsurl_access(url));
+ 
+ 	/*

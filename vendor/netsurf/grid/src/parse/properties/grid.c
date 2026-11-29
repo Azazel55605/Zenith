@@ -696,3 +696,83 @@ css_error css__parse_grid_template(PARSE_ARGS)
 
 css_error css__parse_grid(PARSE_ARGS)
 { return track_shorthand(c, v, ctx, result, true); }
+
+static css_error read_container_type(css_language *c, const parserutils_vector *v,
+		int32_t *pos, css_style *style)
+{
+	const css_token *t = next_token(v, pos);
+	if (!t || t->type != CSS_TOKEN_IDENT) return CSS_INVALID;
+	unsigned char axes;
+	if (word(t, "normal")) axes = 0;
+	else if (word(t, "inline-size")) axes = 1;
+	else if (word(t, "size")) axes = 3;
+	else return CSS_INVALID;
+	parserutils_vector_iterate(v, pos);
+	return store(c, style, CSS_PROP_CONTAINER_TYPE, &axes, axes ? 1 : 0);
+}
+
+static css_error read_container_names(css_language *c, const parserutils_vector *v,
+		int32_t *pos, css_style *style)
+{
+	int32_t first = *pos;
+	const css_token *t = next_token(v, pos);
+	if (t && t->type == CSS_TOKEN_IDENT && word(t, "none")) {
+		parserutils_vector_iterate(v, pos);
+		return store(c, style, CSS_PROP_CONTAINER_NAME, NULL, 0);
+	}
+	size_t bytes = 0;
+	while (t && t->type == CSS_TOKEN_IDENT) {
+		if (get_css_flag_value(c,t) != FLAG_VALUE__NONE || word(t,"default") ||
+		    word(t,"none") || word(t,"and") || word(t,"or") || word(t,"not")) return CSS_INVALID;
+		bytes += lwc_string_length(t->idata) + 1;
+		parserutils_vector_iterate(v, pos);
+		t = next_token(v, pos);
+	}
+	if (!bytes) return CSS_INVALID;
+	char *list = malloc(bytes);
+	if (!list) return CSS_NOMEM;
+	size_t n = 0;
+	while (n < bytes) {
+		t = next_token(v, &first);
+		size_t length = lwc_string_length(t->idata);
+		memcpy(list + n, lwc_string_data(t->idata), length);
+		list[n + length] = 0;
+		n += length + 1;
+		parserutils_vector_iterate(v, &first);
+	}
+	css_error err = store(c, style, CSS_PROP_CONTAINER_NAME, list, bytes);
+	free(list);
+	return err;
+}
+
+static css_error parse_container(PARSE_ARGS, bool name, bool type)
+{
+	int32_t pos = *ctx;
+	const css_token *t = next_token(v, &pos);
+	if (!t) return CSS_INVALID;
+	enum flag_value flag = get_css_flag_value(c, t);
+	css_error err = CSS_OK;
+	if (flag != FLAG_VALUE__NONE) {
+		parserutils_vector_iterate(v, &pos);
+		if (name) err = css_stylesheet_style_flag_value(result, flag, CSS_PROP_CONTAINER_NAME);
+		if (type && err == CSS_OK)
+			err = css_stylesheet_style_flag_value(result, flag, CSS_PROP_CONTAINER_TYPE);
+	} else {
+		if (name) err = read_container_names(c, v, &pos, result);
+		if (type && err == CSS_OK) {
+			if (!name || take_char(v, &pos, '/')) err = read_container_type(c, v, &pos, result);
+			else err = store(c, result, CSS_PROP_CONTAINER_TYPE, NULL, 0);
+		}
+	}
+	if (err != CSS_OK) return err;
+	if (!finished(next_token(v, &pos))) return CSS_INVALID;
+	*ctx = pos;
+	return CSS_OK;
+}
+
+css_error css__parse_container(PARSE_ARGS)
+{ return parse_container(c, v, ctx, result, true, true); }
+css_error css__parse_container_name(PARSE_ARGS)
+{ return parse_container(c, v, ctx, result, true, false); }
+css_error css__parse_container_type(PARSE_ARGS)
+{ return parse_container(c, v, ctx, result, false, true); }

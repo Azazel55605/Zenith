@@ -1,0 +1,46 @@
+--- a/src/html/html_script_element.c
++++ b/src/html/html_script_element.c
+@@ -138,6 +138,8 @@
+ {
+ 	dom_exception err;
+ 
++	new->flags = DOM_HTML_SCRIPT_ELEMENT_FLAG_NON_BLOCKING |
++			(old->flags & DOM_HTML_SCRIPT_ELEMENT_FLAG_ALREADY_STARTED);
+ 	err = dom_html_element_copy_internal(old, new);
+ 	if (err != DOM_NO_ERR) {
+ 		return err;
+--- a/bindings/hubbub/parser.c
++++ b/bindings/hubbub/parser.c
+@@ -45,6 +45,7 @@
+ 					/**< The document's encoding source */
+ 	const char *encoding; 		/**< The document's encoding */
+ 
++	bool fragment;			/**< Fragment scripts are inert */
+ 	bool complete;			/**< Indicate stream completion */
+ 
+ 	dom_msg msg;		/**< Informational messaging function */
+@@ -250,6 +251,8 @@
+ 			goto clean1;
+ 		}
+ 		flags |= DOM_HTML_SCRIPT_ELEMENT_FLAG_PARSER_INSERTED;
++		flags &= ~DOM_HTML_SCRIPT_ELEMENT_FLAG_NON_BLOCKING;
++		if (dom_parser->fragment) flags |= DOM_HTML_SCRIPT_ELEMENT_FLAG_ALREADY_STARTED;
+ 		err = dom_html_script_element_set_flags(script, flags);
+ 		if (err != DOM_NO_ERR) {
+ 			dom_parser->msg(DOM_MSG_CRITICAL, dom_parser->mctx,
+@@ -807,6 +810,7 @@
+ 		return (DOM_HUBBUB_HUBBUB_ERR | error);
+ 	}
+ 
++	binding->fragment = false;
+ 	/* create DOM document */
+ 	err = dom_implementation_create_document(DOM_IMPLEMENTATION_HTML,
+ 						 NULL,
+@@ -939,6 +943,7 @@
+ 		return (DOM_HUBBUB_HUBBUB_ERR | error);
+ 	}
+ 
++	binding->fragment = true;
+ 	/* create DOM document fragment */
+ 	err = dom_document_create_document_fragment(binding->doc,
+ 						    fragment);

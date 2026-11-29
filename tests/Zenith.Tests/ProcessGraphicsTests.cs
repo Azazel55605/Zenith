@@ -28,6 +28,19 @@ public sealed class ProcessGraphicsTests
         public ProcessSurface Open(int width, int height, string title, int format = 1)
         { var s = new ProcessSurface(width, height, title, format); Surfaces.Add(s); return s; }
     }
+    [Fact]
+    public void RendererLifetimeFollowsTheOriginalSurfaceAcrossWindowReplacement()
+    {
+        using var g = new ProcessGraphics(new Host());
+        Assert.Null(g.RendererLifetime());
+        int first = g.Open(160, 100, "First");
+        var live = g.RendererLifetime()!;
+        Assert.True(live());
+        Assert.Equal(0, g.Close(first));
+        Assert.True(g.Open(160, 100, "Second") > first);
+        Assert.False(live());
+        Assert.True(g.RendererLifetime()!());
+    }
     private sealed class FakeTerminal : IProcessTerminal
     {
         public int Keys, Columns, Rows; public bool Closed;

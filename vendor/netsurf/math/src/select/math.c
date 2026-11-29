@@ -6,6 +6,7 @@
 #include "bytecode/opcodes.h"
 #include "select/math.h"
 #include "select/helpers.h"
+#include "select/unit.h"
 #include "math_values.h"
 
 css_error css__cascade_width_math(uint32_t opv, css_style *s, css_select_state *state,
@@ -37,8 +38,8 @@ css_error css__cascade_width_math(uint32_t opv, css_style *s, css_select_state *
 			set(state->computed, type, value, unit) : CSS_OK;
 }
 
-bool css_math_program_px(const void *program, size_t len, const css_computed_style *style,
-		const css_unit_ctx *units, int available, int *out)
+static bool evaluate(const void *program, size_t len, const css_computed_style *style,
+		const css_unit_ctx *units, int available, bool media, double *out)
 {
 	if (len % sizeof(struct css_math_token) || len / sizeof(struct css_math_token) > CSS_MATH_LIMIT) return false;
 	size_t top = 0;
@@ -53,6 +54,8 @@ bool css_math_program_px(const void *program, size_t len, const css_computed_sty
 				if (instruction.unit == CSS_UNIT_PCT) {
 					if (available < 0) return false;
 					v = v * available / 100;
+				} else if (media) {
+					v = (double)css_unit_len2px_mq(units, instruction.value, instruction.unit) / F_1;
 				} else {
 					v = css__device_pixels(style, units, instruction.value, instruction.unit);
 				}
@@ -81,8 +84,24 @@ bool css_math_program_px(const void *program, size_t len, const css_computed_sty
 		stack[top-1] = l;
 	}
 	if (top != 1) return false;
-	*out = css__used_pixels(stack[0]);
+	*out = stack[0];
 	return true;
+}
+
+bool css_math_program_px(const void *program, size_t len, const css_computed_style *style,
+		const css_unit_ctx *units, int available, int *out)
+{
+	double pixels;
+	if (!evaluate(program, len, style, units, available, false, &pixels)) return false;
+	*out = css__used_pixels(pixels);
+	return true;
+}
+
+/* Media features compare CSS pixel lengths before rounding to device pixels.
+ * em/rem use the initial font, independent of the author's root font size. */
+bool css_math_media_length(const lwc_string *program, const css_unit_ctx *units, double *out)
+{
+	return evaluate(lwc_string_data(program), lwc_string_length(program), NULL, units, -1, true, out);
 }
 
 bool css__math_pixels(const lwc_string *program, const css_computed_style *style,

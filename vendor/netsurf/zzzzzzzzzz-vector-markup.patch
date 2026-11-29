@@ -1,0 +1,111 @@
+--- a/content/handlers/javascript/duktape/Element.bnd
++++ b/content/handlers/javascript/duktape/Element.bnd
+@@ -11,6 +11,7 @@
+ class Element {
+ 	prologue %{
+ #include <utils/corestrings.h>
++#include "content/handlers/html/markup.h"
+ #include <dom/bindings/hubbub/parser.h>
+ %};
+ };
+@@ -441,7 +442,21 @@
+ 
+ getter Element::innerHTML()
+ %{
+-	duk_push_lstring(ctx, "", 0);
++	dom_string *text = NULL;
++	dom_exception err = html_serialize_markup(priv->parent.node, false, 1024 * 1024, &text);
++	if (err) return duk_error(ctx, DUK_ERR_RANGE_ERROR, "Markup serialization limit");
++	dukky_push_dom_string(ctx, text);
++	dom_string_unref(text);
++	return 1;
++%}
++
++getter Element::outerHTML()
++%{
++	dom_string *text = NULL;
++	dom_exception err = html_serialize_markup(priv->parent.node, true, 1024 * 1024, &text);
++	if (err) return duk_error(ctx, DUK_ERR_RANGE_ERROR, "Markup serialization limit");
++	dukky_push_dom_string(ctx, text);
++	dom_string_unref(text);
+ 	return 1;
+ %}
+ 
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -29,6 +29,8 @@
+ #include <string.h>
+ #include <stdbool.h>
+ #include <dom/dom.h>
++#include <nsutils/base64.h>
++#include "html/markup.h"
+ 
+ #include "utils/nsoption.h"
+ #include "utils/corestrings.h"
+@@ -1891,6 +1893,36 @@
+  */
+ 
+ 
++/* A replacement image has its own inert decoder. Embedded scripts, image and
++ * foreignObject children never become HTML boxes or network fetches. */
++static bool box_inline_svg(dom_node *node, html_content *html, struct box *box)
++{
++	static const char prefix[] = "data:image/svg+xml;base64,";
++	dom_string *markup = NULL;
++	if (!nsoption_bool(foreground_images) ||
++			ns_computed_display(box->style, false) == CSS_DISPLAY_NONE) return true;
++	box->flags |= IS_REPLACED;
++	dom_exception err = html_serialize_markup(node, true, 262144, &markup);
++	if (err != DOM_NO_ERR) return err != DOM_NO_MEM_ERR;
++	size_t length = dom_string_byte_length(markup);
++	size_t encoded = (length + 2) / 3 * 4;
++	char *address = malloc(sizeof(prefix) + encoded + 1);
++	if (!address) { dom_string_unref(markup); return false; }
++	memcpy(address, prefix, sizeof(prefix)-1);
++	nsuerror b64 = nsu_base64_encode((const uint8_t *)dom_string_data(markup), length,
++			(uint8_t *)address + sizeof(prefix)-1, &encoded);
++	dom_string_unref(markup);
++	address[sizeof(prefix)-1 + encoded] = 0;
++	nsurl *url = NULL;
++	bool ok = b64 == NSUERROR_OK && nsurl_create(address, &url) == NSERROR_OK;
++	free(address);
++	if (ok) {
++		ok = html_fetch_object(html, url, box, image_types, false);
++		nsurl_unref(url);
++	}
++	return ok;
++}
++
+ /* exported interface documented in html/box_special.h */
+ bool
+ convert_special_elements(dom_node *node,
+@@ -1902,6 +1934,20 @@
+ 	dom_html_element_type tag_type;
+ 	bool res;
+ 
++	dom_string *ns = NULL;
++	exc = dom_node_get_namespace(node, &ns);
++	if (exc != DOM_NO_ERR) return false;
++	bool foreign_svg = ns && !strcmp(dom_string_data(ns), "http://www.w3.org/2000/svg");
++	dom_string_unref(ns);
++	if (foreign_svg) {
++		dom_string *name = NULL;
++		exc = dom_node_get_node_name(node, &name);
++		if (exc != DOM_NO_ERR) return false;
++		bool svg_root = name && !strcasecmp(dom_string_data(name), "svg");
++		dom_string_unref(name);
++		*convert_children = false;
++		return !svg_root || box_inline_svg(node, content, box);
++	}
+ 	exc = dom_html_element_get_tag_type(node, &tag_type);
+ 	if (exc != DOM_NO_ERR) {
+ 		tag_type = DOM_HTML_ELEMENT_TYPE__UNKNOWN;
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -158,3 +158,6 @@
+ 	background: yellow;
+ 	color: black;
+ }
++
++/* Inline SVG establishes a replaced viewport. */
++svg { display: inline-block; }

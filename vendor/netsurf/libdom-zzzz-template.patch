@@ -1,0 +1,272 @@
+--- a/bindings/hubbub/parser.c
++++ b/bindings/hubbub/parser.c
+@@ -697,6 +697,15 @@
+ 	return HUBBUB_UNKNOWN;
+ }
+ 
++static hubbub_error template_content(void *parser, void *element, void **fragment)
++{
++	(void)parser;
++	dom_document_fragment *content;
++	dom_exception err = dom_html_template_get_content(element, &content);
++	*fragment = content;
++	return err == DOM_NO_ERR && content != NULL ? HUBBUB_OK : HUBBUB_NOMEM;
++}
++
+ static hubbub_tree_handler tree_handler = {
+ 	create_comment,
+ 	create_doctype,
+@@ -716,7 +725,8 @@
+ 	set_quirks_mode,
+ 	change_encoding,
+ 	complete_script,
+-	NULL
++	NULL,
++	template_content
+ };
+ 
+ /**
+--- a/include/dom/html/html_element.h
++++ b/include/dom/html/html_element.h
+@@ -15,6 +15,10 @@
+ 
+ dom_exception dom_html_element_get_nonce(dom_html_element *element, dom_string **value);
+ dom_exception dom_html_element_set_nonce(dom_html_element *element, dom_string *value);
++
++struct dom_document_fragment;
++/** Returns a referenced content fragment for an HTML template, NULL otherwise. */
++dom_exception dom_html_template_get_content(dom_node *node, struct dom_document_fragment **result);
+ 
+ typedef struct dom_html_element_vtable {
+ 	struct dom_element_vtable base;
+--- a/src/core/doc_fragment.c
++++ b/src/core/doc_fragment.c
+@@ -20,7 +20,18 @@
+  */
+ struct dom_document_fragment {
+ 	dom_node_internal base;		/**< Base node */
++	dom_node_internal *host;
+ };
++
++void _dom_fragment_set_host(dom_document_fragment *fragment, dom_node_internal *host)
++{
++	fragment->host = host;
++}
++
++dom_node_internal *_dom_fragment_host(const dom_document_fragment *fragment)
++{
++	return fragment->host;
++}
+ 
+ static const struct dom_node_vtable df_vtable = {
+ 	{
+@@ -58,6 +69,7 @@
+ 	if (f == NULL)
+ 		return DOM_NO_MEM_ERR;
+ 
++	f->host = NULL;
+ 	f->base.base.vtable = &df_vtable;
+ 	f->base.vtable = &df_protect_vtable;
+ 
+@@ -110,6 +122,7 @@
+ 	if (new_f == NULL)
+ 		return DOM_NO_MEM_ERR;
+ 
++	new_f->host = NULL;
+ 	err = dom_node_copy_internal(old, new_f);
+ 	if (err != DOM_NO_ERR) {
+ 		free(new_f);
+--- a/src/core/doc_fragment.h
++++ b/src/core/doc_fragment.h
+@@ -15,6 +15,10 @@
+ 		dom_string *name, dom_string *value,
+ 		dom_document_fragment **result);
+ 
++/* Weak template host, used only for host-inclusive cycle checks. */
++void _dom_fragment_set_host(dom_document_fragment *fragment, dom_node_internal *host);
++dom_node_internal *_dom_fragment_host(const dom_document_fragment *fragment);
++
+ void _dom_document_fragment_destroy(dom_document_fragment *frag);
+ 
+ #define _dom_document_fragment_initialise	_dom_node_initialise
+--- a/src/core/document.c
++++ b/src/core/document.c
+@@ -15,6 +15,7 @@
+ #include <dom/core/document.h>
+ #include <dom/core/implementation.h>
+ 
++#include "html/html_element.h"
+ #include "core/string.h"
+ #include "core/attr.h"
+ #include "core/cdatasection.h"
+@@ -1468,6 +1469,11 @@
+ 	}
+ 
+ 	if (deep == true) {
++		err = dom_html_template_copy_content(n, ret, doc);
++		if (err != DOM_NO_ERR) {
++			dom_node_unref(ret);
++			return err;
++		}
+ 		child = ((dom_node_internal *) node)->first_child;
+ 		while (child != NULL) {
+ 			err = dom_document_import_node(doc, child, deep,
+--- a/src/core/node.c
++++ b/src/core/node.c
+@@ -21,6 +21,7 @@
+ #include <dom/core/document_type.h>
+ #include <dom/events/events.h>
+ 
++#include "html/html_element.h"
+ #include "core/string.h"
+ #include "core/namednodemap.h"
+ #include "core/attr.h"
+@@ -748,7 +749,8 @@
+ 		return DOM_NOT_FOUND_ERR;
+ 	
+ 	/* Ensure that new_child is not an ancestor of node, nor node itself */
+-	for (n = node; n != NULL; n = n->parent) {
++	for (n = node; n != NULL; n = n->type == DOM_DOCUMENT_FRAGMENT_NODE ?
++			_dom_fragment_host((dom_document_fragment *)n) : n->parent) {
+ 		if (n == new_child)
+ 			return DOM_HIERARCHY_REQUEST_ERR;
+ 	}
+@@ -890,7 +892,8 @@
+ 		return DOM_NOT_FOUND_ERR;
+ 
+ 	/* Ensure that new_child is not an ancestor of node, nor node itself */
+-	for (n = node; n != NULL; n = n->parent) {
++	for (n = node; n != NULL; n = n->type == DOM_DOCUMENT_FRAGMENT_NODE ?
++			_dom_fragment_host((dom_document_fragment *)n) : n->parent) {
+ 		if (n == new_child)
+ 			return DOM_HIERARCHY_REQUEST_ERR;
+ 	}
+@@ -1116,6 +1119,11 @@
+ 	}
+ 
+ 	if (deep) {
++		err = dom_html_template_copy_content(node, n, NULL);
++		if (err != DOM_NO_ERR) {
++			dom_node_unref(n);
++			return err;
++		}
+ 		child = node->first_child;
+ 		while (child != NULL) {
+ 			err = dom_node_clone_node(child, deep, (void *) &r);
+--- a/src/html/html_element.c
++++ b/src/html/html_element.c
+@@ -7,6 +7,8 @@
+ 
+ #include <assert.h>
+ #include <stdlib.h>
++#include <dom/core/doc_fragment.h>
++#include <dom/core/document.h>
+ #include <string.h>
+ #include <stdio.h>
+ 
+@@ -14,6 +16,7 @@
+ #include "html/html_element.h"
+ 
+ #include "core/node.h"
++#include "core/doc_fragment.h"
+ #include "core/attr.h"
+ #include "core/document.h"
+ #include "utils/utils.h"
+@@ -38,6 +41,55 @@
+ 	DOM_ELEMENT_PROTECT_VTABLE
+ };
+ 
++/* Only template elements carry the extra fragment reference. Ordinary
++ * elements, including an element appended through Node.appendChild(), keep
++ * their normal child lists. */
++struct template_element {
++	dom_html_element base;
++	dom_document_fragment *content;
++};
++
++static bool is_template(const dom_node_internal *n)
++{
++	return n && n->type == DOM_ELEMENT_NODE && n->base.vtable == &_dom_html_element_vtable &&
++			((const dom_html_element *)n)->type == DOM_HTML_ELEMENT_TYPE_TEMPLATE;
++}
++
++dom_exception dom_html_template_get_content(dom_node *node, dom_document_fragment **result)
++{
++	*result = NULL;
++	if (!is_template((dom_node_internal *)node)) return DOM_NO_ERR;
++	struct template_element *t = (struct template_element *)node;
++	if (!t->content) {
++		dom_exception err = dom_document_create_document_fragment(((dom_node_internal *)node)->owner,
++				&t->content);
++		if (err != DOM_NO_ERR) return err;
++		_dom_fragment_set_host(t->content, (dom_node_internal *)node);
++	}
++	*result = (dom_document_fragment *)dom_node_ref(t->content);
++	return DOM_NO_ERR;
++}
++
++dom_exception dom_html_template_copy_content(dom_node_internal *source,
++		dom_node_internal *target, dom_document *destination)
++{
++	if (!is_template(source)) return DOM_NO_ERR;
++	struct template_element *from = (struct template_element *)source;
++	if (!from->content) return DOM_NO_ERR;
++	dom_document_fragment *content = NULL;
++	dom_exception err;
++	if (destination) {
++		err = dom_document_import_node(destination, from->content, true, (dom_node **)&content);
++	} else {
++		err = dom_node_clone_node(from->content, true, (dom_node **)&content);
++	}
++	if (err == DOM_NO_ERR) {
++		((struct template_element *)target)->content = content;
++		_dom_fragment_set_host(content, target);
++	}
++	return err;
++}
++
+ dom_exception _dom_html_element_create(
+ 		struct dom_html_element_create_params *params,
+ 		struct dom_html_element **result)
+@@ -45,7 +97,7 @@
+ 	dom_exception error;
+ 	dom_html_element *el;
+ 
+-	el = malloc(sizeof(struct dom_html_element));
++	el = calloc(1, params->type == DOM_HTML_ELEMENT_TYPE_TEMPLATE ? sizeof(struct template_element) : sizeof(dom_html_element));
+ 	if (el == NULL)
+ 		return DOM_NO_MEM_ERR;
+ 
+@@ -81,6 +133,11 @@
+ 
+ void _dom_html_element_finalise(struct dom_html_element *ele)
+ {
++	if (ele->type == DOM_HTML_ELEMENT_TYPE_TEMPLATE) {
++		dom_document_fragment *content = ((struct template_element *)ele)->content;
++		if (content) _dom_fragment_set_host(content, NULL);
++		dom_node_unref(content);
++	}
+ 	_dom_element_finalise(&ele->base);
+ }
+ 
+@@ -104,7 +161,7 @@
+ 	dom_html_element *new_node;
+ 	dom_exception err;
+ 
+-	new_node = malloc(sizeof(dom_html_element));
++	new_node = calloc(1, is_template(old) ? sizeof(struct template_element) : sizeof(dom_html_element));
+ 	if (new_node == NULL)
+ 		return DOM_NO_MEM_ERR;
+ 
+--- a/src/html/html_element.h
++++ b/src/html/html_element.h
+@@ -24,6 +24,9 @@
+ 			/**< The base class */
+ 	dom_html_element_type type;
+ };
++
++dom_exception dom_html_template_copy_content(dom_node_internal *source,
++		dom_node_internal *target, struct dom_document *destination);
+ 
+ struct dom_html_element_create_params {
+ 	dom_html_element_type type;

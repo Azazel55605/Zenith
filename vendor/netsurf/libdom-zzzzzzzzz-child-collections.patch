@@ -1,0 +1,230 @@
+--- a/src/html/html_collection.c
++++ b/src/html/html_collection.c
+@@ -6,5 +6,6 @@
+  */
+ 
++#include <dom/dom.h>
+ #include <assert.h>
+ #include <stdlib.h>
+ 
+@@ -69,6 +69,7 @@
+ 	dom_node_ref(root);
+ 
+ 	col->ic = ic;
++	col->direct_name = NULL;
+ 	col->ctx = ctx;
+ 	col->refcnt = 1;
+ 
+@@ -88,6 +89,7 @@
+ 	dom_node_unref(col->root);
+ 	col->root = NULL;
+ 
++	dom_string_unref(col->direct_name);
+ 	col->ic = NULL;
+ }
+ 
+@@ -105,6 +107,45 @@
+ 
+ /*-----------------------------------------------------------------------*/
+ /* Public API */
++
++static bool immediate_child(dom_node_internal *node, void *parent)
++{
++	return node->parent == parent;
++}
++
++dom_exception dom_html_collection_children(dom_node *parent, dom_html_collection **out)
++{
++	dom_node_internal *root = (dom_node_internal *)parent;
++	dom_html_document *doc = root->type == DOM_DOCUMENT_NODE ?
++			(dom_html_document *)root : (dom_html_document *)root->owner;
++	dom_exception err = _dom_html_collection_create(doc, root, immediate_child, root, out);
++	if (err == DOM_NO_ERR) {
++		err = dom_string_create_interned((const uint8_t *)"name", 4, &(*out)->direct_name);
++		if (err != DOM_NO_ERR) {
++			dom_html_collection_unref(*out);
++			*out = NULL;
++		}
++	}
++	return err;
++}
++
++/* A ParentNode collection visits its immediate children. Other collections
++ * walk the subtree rooted at the collection's root, including the root. */
++static dom_node_internal *collection_first(dom_html_collection *col)
++{
++	return col->direct_name ? col->root->first_child : col->root;
++}
++
++static dom_node_internal *collection_next(dom_html_collection *col, dom_node_internal *node)
++{
++	if (col->direct_name)
++		return node->next;
++	if (node->first_child)
++		return node->first_child;
++	while (node != col->root && !node->next)
++		node = node->parent;
++	return node == col->root ? NULL : node->next;
++}
+ 
+ /**
+  * Get the length of this dom_html_collection
+@@ -116,7 +157,7 @@
+ dom_exception dom_html_collection_get_length(dom_html_collection *col,
+ 		uint32_t *len)
+ {
+-	struct dom_node_internal *node = col->root;
++	struct dom_node_internal *node = collection_first(col);
+ 	*len = 0;
+ 
+ 	while (node != NULL) {
+@@ -124,26 +165,7 @@
+ 		    col->ic(node, col->ctx) == true)
+ 			(*len)++;
+ 
+-		/* Depth first iterating */
+-		if (node->first_child != NULL) {
+-			node = node->first_child;
+-		} else if (node->next != NULL) {
+-			node = node->next;
+-		} else {
+-			/* No children and siblings */
+-			struct dom_node_internal *parent = node->parent;
+-
+-			while (node != col->root &&
+-					node == parent->last_child) {
+-				node = parent;
+-				parent = parent->parent;
+-			}
+-			
+-			if (node == col->root)
+-				node = NULL;
+-			else
+-				node = node->next;
+-		}
++		node = collection_next(col, node);
+ 	}
+ 
+ 	return DOM_NO_ERR;
+@@ -160,7 +182,7 @@
+ dom_exception dom_html_collection_item(dom_html_collection *col,
+ 		uint32_t index, struct dom_node **node)
+ {
+-	struct dom_node_internal *n = col->root;
++	struct dom_node_internal *n = collection_first(col);
+ 	uint32_t len = 0;
+ 
+ 	while (n != NULL) {
+@@ -168,32 +190,13 @@
+ 		    col->ic(n, col->ctx) == true)
+ 			len++;
+ 
+-		if (len == index + 1) {
++		if (len && len - 1 == index) {
+ 			dom_node_ref(n);
+ 			*node = (struct dom_node *) n;
+ 			return DOM_NO_ERR;
+ 		}
+ 
+-		/* Depth first iterating */
+-		if (n->first_child != NULL) {
+-			n = n->first_child;
+-		} else if (n->next != NULL) {
+-			n = n->next;
+-		} else {
+-			/* No children and siblings */
+-			struct dom_node_internal *parent = n->parent;
+-
+-			while (n != col->root &&
+-					n == parent->last_child) {
+-				n = parent;
+-				parent = parent->parent;
+-			}
+-			
+-			if (n == col->root)
+-				n = NULL;
+-			else
+-				n = n->next;
+-		}
++		n = collection_next(col, n);
+ 	}
+ 
+ 	/* Not find the node */
+@@ -212,8 +215,8 @@
+ dom_exception dom_html_collection_named_item(dom_html_collection *col,
+ 		dom_string *name, struct dom_node **node)
+ {
+-	struct dom_node_internal *n = col->root;
+-	dom_html_document *doc = (dom_html_document *)dom_node_get_owner(n);
++	struct dom_node_internal *n = collection_first(col);
++	dom_html_document *doc = col->doc;
+ 	dom_exception err;
+ 
+ 	while (n != NULL) {
+@@ -240,13 +243,15 @@
+ 
+ 			/* Check for Name attr if id not matched/found */
+ 			err = _dom_element_get_attribute((dom_element *)n,
+-					doc->memoised[hds_name], &id_name);
++					col->direct_name ? col->direct_name : doc->memoised[hds_name], &id_name);
+ 			if(err != DOM_NO_ERR) {
+ 				return err;
+ 			}
+ 
+ 			if (id_name != NULL) {
+-				if (dom_string_isequal(name, id_name)) {
++				if ((!col->direct_name || !n->namespace ||
++				     dom_string_isequal(n->namespace, dom_namespaces[DOM_NAMESPACE_HTML])) &&
++				    dom_string_isequal(name, id_name)) {
+ 					*node = dom_node_ref(n);
+ 					dom_string_unref(id_name);
+ 
+@@ -256,26 +261,7 @@
+ 			}
+ 		}
+ 
+-		/* Depth first iterating */
+-		if (n->first_child != NULL) {
+-			n = n->first_child;
+-		} else if (n->next != NULL) {
+-			n = n->next;
+-		} else {
+-			/* No children and siblings */
+-			struct dom_node_internal *parent = n->parent;
+-
+-			while (n != col->root &&
+-					n == parent->last_child) {
+-				n = parent;
+-				parent = parent->parent;
+-			}
+-			
+-			if (n == col->root)
+-				n = NULL;
+-			else
+-				n = n->next;
+-		}
++		n = collection_next(col, n);
+ 	}
+ 
+ 	/* Not found the target node */
+--- a/src/html/html_collection.h
++++ b/src/html/html_collection.h
+@@ -30,6 +30,7 @@
+ 					 */
+ 	struct dom_node_internal *root;
+ 			/**< The root node of this collection */
++	dom_string *direct_name; /**< Name key for a direct-child collection. */
+ 	uint32_t refcnt;
+ 			/**< Reference counting */
+ };
+--- a/include/dom/html/html_collection.h
++++ b/include/dom/html/html_collection.h
+@@ -15,6 +15,8 @@
+ 
+ typedef struct dom_html_collection dom_html_collection;
+ 
++dom_exception dom_html_collection_children(struct dom_node *parent, dom_html_collection **out);
++
+ dom_exception dom_html_collection_get_length(dom_html_collection *col,
+ 		uint32_t *len);
+ dom_exception dom_html_collection_item(dom_html_collection *col,

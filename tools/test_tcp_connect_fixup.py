@@ -37,6 +37,7 @@ class TcpConnectFixupTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn('Adapted TCP port candidates', result.stdout)
         self.assertIn('Adapted IPv4 queued transmissions to FIFO order', result.stdout)
+        self.assertIn(b'TcpWait', self.copy.read_bytes())
         self.assertEqual(original, self.source.read_bytes())
 
     def test_seeded_port_adaptation_is_byte_idempotent(self):

@@ -1,0 +1,86 @@
+--- a/src/duk-libdom-interface.c
++++ b/src/duk-libdom-interface.c
+@@ -110,28 +110,6 @@
+         outputf(outc,
+                 "\tduk_put_prop_string(ctx, 0, %s_magic_string_private);\n\n",
+                 DLPFX);
+-
+-        return 0;
+-}
+-
+-
+-/**
+- * generate code that gets a private pointer
+- */
+-static int
+-output_safe_get_private(struct opctx *outc, char *class_name, int idx)
+-{
+-        outputf(outc,
+-                "\t%s_private_t *priv;\n", class_name);
+-        outputf(outc,
+-                "\tduk_get_prop_string(ctx, %d, %s_magic_string_private);\n",
+-                idx, DLPFX);
+-        outputf(outc,
+-                "\tpriv = duk_get_pointer(ctx, -1);\n");
+-        outputf(outc,
+-                "\tduk_pop(ctx);\n");
+-        outputf(outc,
+-                "\tif (priv == NULL) return 0;\n\n");
+ 
+         return 0;
+ }
+@@ -484,7 +462,10 @@
+         outputf(outc,
+                 "{\n");
+ 
+-        output_safe_get_private(outc, interfacee->class_name, 0);
++        outputf(outc,
++                "\t%s_private_t *priv = %s_take_private(ctx, 0);\n"
++                "\tif (priv == NULL) return 0;\n\n",
++                interfacee->class_name, DLPFX);
+ 
+         /* generate call to finaliser */
+         outputf(outc,
+--- a/src/duk-libdom.c
++++ b/src/duk-libdom.c
+@@ -315,6 +315,9 @@
+                 DLPFX);
+ 
+         outputf(bindc,
++                "void *%s_take_private(duk_context *ctx, duk_idx_t index);\n", DLPFX);
++
++        outputf(bindc,
+                 "duk_ret_t %s_create_prototypes(duk_context *ctx);\n", DLPFX);
+ 
+         close_header(ir, bindc);
+@@ -379,6 +382,30 @@
+ 
+         outputf(bindc, "\n");
+ 
++
++        outputf(bindc,
++                "/* Finalizers are inherited. Release only state allocated on this wrapper. */\n"
++                "void *%s_take_private(duk_context *ctx, duk_idx_t index)\n"
++                "{\n"
++                "\tduk_idx_t obj = duk_normalize_index(ctx, index);\n"
++                "\tduk_push_string(ctx, PRIVATE_MAGIC);\n"
++                "\tduk_get_prop_desc(ctx, obj, 0);\n"
++                "\tif (duk_is_undefined(ctx, -1)) {\n"
++                "\t\tduk_pop(ctx);\n"
++                "\t\treturn NULL;\n"
++                "\t}\n"
++                "\tduk_get_prop_string(ctx, -1, \"value\");\n"
++                "\tvoid *priv = duk_get_pointer(ctx, -1);\n"
++                "\tduk_pop_2(ctx);\n"
++                "\tif (priv != NULL) {\n"
++                "\t\t/* Consume the hidden slot before cleanup, even on a frozen wrapper. */\n"
++                "\t\tduk_push_string(ctx, PRIVATE_MAGIC);\n"
++                "\t\tduk_push_pointer(ctx, NULL);\n"
++                "\t\tduk_def_prop(ctx, obj, DUK_DEFPROP_HAVE_VALUE | DUK_DEFPROP_FORCE);\n"
++                "\t}\n"
++                "\treturn priv;\n"
++                "}\n"
++                "\n", DLPFX);
+ 
+         /* instanceof helper */
+         outputf(bindc,

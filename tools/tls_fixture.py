@@ -4,7 +4,7 @@ import hashlib
 import ssl
 import subprocess
 
-def certificates(directory):
+def certificates(directory, *, browser_consent_hosts=False):
     directory = Path(directory); directory.mkdir(parents=True, exist_ok=True)
     # openssl ca gives explicit validity dates, independent of the build host RTC.
     def run(*args):
@@ -12,6 +12,9 @@ def certificates(directory):
     run('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(directory/'ca.key'),
         '-out', str(directory/'initial-ca.pem'), '-days', '3650', '-subj', '/CN=Zenith disposable test CA')
     (directory/'index').write_text(''); (directory/'serial').write_text('01\n')
+    dns = "DNS:mirror.home,IP:10.0.2.2,IP:127.0.0.1"
+    if browser_consent_hosts:
+        dns += ",DNS:search.fixture.test,DNS:consent.fixture.test"
     config = directory/'ca.conf'
     config.write_text(f'''[ca]
 default_ca=default
@@ -30,7 +33,7 @@ commonName=supplied
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth
-subjectAltName=DNS:mirror.home,IP:10.0.2.2,IP:127.0.0.1
+subjectAltName={dns}
 [root]
 basicConstraints=critical,CA:TRUE
 keyUsage=critical,keyCertSign,cRLSign

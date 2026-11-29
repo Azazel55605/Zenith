@@ -1,0 +1,210 @@
+--- a/content/handlers/html/dom_event.c
++++ b/content/handlers/html/dom_event.c
+@@ -605,6 +605,10 @@
+ 		return;
+ 	}
+ 
++	if (!html_node_is_connected(htmlc, (dom_node *)node)) {
++		dom_node_unref(node);
++		return;
++	}
+ 	exc = dom_node_get_node_type(node, &type);
+ 	if ((exc == DOM_NO_ERR) && (type == DOM_ELEMENT_NODE)) {
+ 		/* an element node has been inserted */
+@@ -631,6 +635,14 @@
+ 		case DOM_HTML_ELEMENT_TYPE_META:
+ 			html_process_inserted_meta(htmlc, (dom_node *)node);
+ 			break;
++
++		case DOM_HTML_ELEMENT_TYPE_STYLE: {
++			bool children = false;
++			if (nsoption_bool(author_level_css) &&
++			    dom_node_has_child_nodes(node, &children) == DOM_NO_ERR && children)
++				html_css_update_style(htmlc, (dom_node *)node);
++			break;
++		}
+ 
+ 		case DOM_HTML_ELEMENT_TYPE_SCRIPT:
+ 			dom_SCRIPT_showed_up(htmlc,
+@@ -676,32 +688,9 @@
+ dom_default_action_DOMNodeInsertedIntoDocument_cb(struct dom_event *evt,
+ 						  void *pw)
+ {
+-	html_content *htmlc = pw;
+-	dom_event_target *node;
+-	dom_node_type type;
+-	dom_exception exc;
+-
+-	exc = dom_event_get_target(evt, &node);
+-	if ((exc == DOM_NO_ERR) && (node != NULL)) {
+-		exc = dom_node_get_node_type(node, &type);
+-		if ((exc == DOM_NO_ERR) && (type == DOM_ELEMENT_NODE)) {
+-			/* an element node has been modified */
+-			dom_html_element_type tag_type;
+-
+-			exc = dom_html_element_get_tag_type(node, &tag_type);
+-			if (exc != DOM_NO_ERR) {
+-				tag_type = DOM_HTML_ELEMENT_TYPE__UNKNOWN;
+-			}
+-
+-			switch (tag_type) {
+-			case DOM_HTML_ELEMENT_TYPE_SCRIPT:
+-				dom_SCRIPT_showed_up(htmlc, (dom_html_script_element *) node);
+-			default:
+-				break;
+-			}
+-		}
+-		dom_node_unref(node);
+-	}
++	/* LibDOM reports a newly attached subtree's descendants here and its
++	 * root in DOMNodeInserted. Both become active upon connection. */
++	dom_default_action_DOMNodeInserted_cb(evt, pw);
+ }
+ 
+ 
+@@ -718,11 +707,14 @@
+ 
+ 	exc = dom_event_get_target(evt, &node);
+ 	if ((exc == DOM_NO_ERR) && (node != NULL)) {
++		if (!html_node_is_connected(htmlc, (dom_node *)node)) {
++			dom_node_unref(node);
++			return;
++		}
+ 		/* Class, text, child-list and attribute edits all dispatch this event.
+ 		 * Let the listener return before replacing its hit-test boxes. */
+ 		if (htmlc->enable_scripting && !htmlc->dom_modified &&
+-		    (htmlc->layout || htmlc->box_conversion_context) &&
+-		    html_node_is_connected(htmlc, (dom_node *)node))
++		    (htmlc->layout || htmlc->box_conversion_context))
+ 			html_dom_modified(htmlc);
+ 		if (htmlc->title == (dom_node *)node) {
+ 			/* Node is our title node */
+--- a/content/handlers/javascript/duktape/Element.bnd
++++ b/content/handlers/javascript/duktape/Element.bnd
+@@ -453,7 +453,8 @@
+ 	dom_hubbub_error error;
+ 	dom_hubbub_parser *parser = NULL;
+ 	struct dom_document *doc = NULL;
+-	struct dom_document_fragment *fragment = NULL;
++	struct dom_document_fragment *fragment = NULL, *template_content = NULL;
++	struct dom_node *destination = priv->parent.node;
+ 	dom_exception exc;
+ 	struct dom_node *child = NULL, *html = NULL, *body = NULL;
+ 	struct dom_nodelist *bodies = NULL;
+@@ -491,17 +492,21 @@
+ 
+ 	/* Parse is finished, transfer contents of fragment into node */
+ 
++	exc = dom_html_template_get_content(destination, &template_content);
++	if (exc != DOM_NO_ERR) goto out;
++	if (template_content != NULL) destination = (dom_node *)template_content;
++
+ 	/* 1. empty this node */
+-	exc = dom_node_get_first_child(priv->parent.node, &child);
++	exc = dom_node_get_first_child(destination, &child);
+ 	if (exc != DOM_NO_ERR) goto out;
+ 	while (child != NULL) {
+ 		struct dom_node *cref;
+-		exc = dom_node_remove_child(priv->parent.node, child, &cref);
++		exc = dom_node_remove_child(destination, child, &cref);
+ 		if (exc != DOM_NO_ERR) goto out;
+ 		dom_node_unref(child);
+ 		child = NULL;
+ 		dom_node_unref(cref);
+-		exc = dom_node_get_first_child(priv->parent.node, &child);
++		exc = dom_node_get_first_child(destination, &child);
+ 		if (exc != DOM_NO_ERR) goto out;
+ 	}
+ 
+@@ -519,7 +524,7 @@
+ 
+ 	/* And now we can get the body which will be the zeroth body */
+ 	exc = dom_nodelist_item(bodies, 0, &body);
+-	if (exc != DOM_NO_ERR) goto out;
++	if (exc != DOM_NO_ERR || !body) goto out;
+ 
+ 	/* 3. Migrate the children */
+ 	exc = dom_node_get_first_child(body, &child);
+@@ -529,7 +534,7 @@
+ 		exc = dom_node_remove_child(body, child, &cref);
+ 		if (exc != DOM_NO_ERR) goto out;
+ 		dom_node_unref(cref);
+-		exc = dom_node_append_child(priv->parent.node, child, &cref);
++		exc = dom_node_append_child(destination, child, &cref);
+ 		if (exc != DOM_NO_ERR) goto out;
+ 		dom_node_unref(cref);
+ 		dom_node_unref(child);
+@@ -538,6 +543,7 @@
+ 		if (exc != DOM_NO_ERR) goto out;
+ 	}
+ out:
++	dom_node_unref(template_content);
+ 	if (parser != NULL) {
+ 		dom_hubbub_parser_destroy(parser);
+ 	}
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -236,6 +236,9 @@
+ 	case DOM_HTML_ELEMENT_TYPE_HTML:
+ 		SET_HTML_CLASS(HTML)
+ 		break;
++	case DOM_HTML_ELEMENT_TYPE_TEMPLATE:
++		SET_HTML_CLASS(TEMPLATE)
++		break;
+ 	case DOM_HTML_ELEMENT_TYPE_HEAD:
+ 		SET_HTML_CLASS(HEAD)
+ 		break;
+@@ -487,10 +490,12 @@
+ 	case DOM_DOCUMENT_NODE:
+ 		duk_push_string(ctx, PROTO_NAME(DOCUMENT));
+ 		break;
++	case DOM_DOCUMENT_FRAGMENT_NODE:
++		duk_push_string(ctx, PROTO_NAME(DOCUMENTFRAGMENT));
++		break;
+ 	case DOM_ATTRIBUTE_NODE:
+ 	case DOM_PROCESSING_INSTRUCTION_NODE:
+ 	case DOM_DOCUMENT_TYPE_NODE:
+-	case DOM_DOCUMENT_FRAGMENT_NODE:
+ 	case DOM_NOTATION_NODE:
+ 	case DOM_ENTITY_REFERENCE_NODE:
+ 	case DOM_ENTITY_NODE:
+--- a/content/handlers/javascript/duktape/netsurf.bnd
++++ b/content/handlers/javascript/duktape/netsurf.bnd
+@@ -153,6 +153,26 @@
+ init HTMLUnknownElement(struct dom_html_element *html_unknown_element::html_element);
+ init HTMLDirectoryElement(struct dom_html_element *html_directory_element::html_element);
+ init HTMLTemplateElement(struct dom_html_element *html_template_element::html_element);
++
++getter HTMLTemplateElement::content()
++%{
++	dom_document_fragment *content;
++	dom_exception err = dom_html_template_get_content(((node_private_t *)priv)->node, &content);
++	if (err != DOM_NO_ERR || !content) return DUK_RET_ERROR;
++	dukky_push_node(ctx, (dom_node *)content);
++	dom_node_unref(content);
++	return 1;
++%}
++
++method DocumentFragment::querySelector()
++%{
++	return dukky_dom_query(ctx, ((node_private_t *)priv)->node, DUKKY_FIRST);
++%}
++method DocumentFragment::querySelectorAll()
++%{
++	return dukky_dom_query(ctx, ((node_private_t *)priv)->node, DUKKY_ALL);
++%}
++
+ init HTMLDialogElement(struct dom_html_element *html_dialog_element::html_element);
+ init HTMLMenuItemElement(struct dom_html_element *html_menu_item_element::html_element);
+ init HTMLDetailsElement(struct dom_html_element *html_details_element::html_element);
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -6,7 +6,7 @@
+ 
+ html { display: block; }
+ 
+-head { display: none; }
++head, template { display: none; }
+ 
+ body { display: block; margin: 8px; line-height: 1.33; }
+ 

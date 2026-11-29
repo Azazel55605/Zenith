@@ -1,0 +1,400 @@
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -180,7 +180,19 @@
+ /**
+  * Node in box tree. All dimensions are in pixels.
+  */
++/* Stacking entries are allocated together after layout, only for positioned
++ * items/contexts. Children are in stable order by level and tree position. */
++struct box_layer {
++	struct box *box;
++	struct box_layer *owner;
++	struct box_layer **children;
++	size_t count;
++	int32_t level;
++	bool context;
++};
++
+ struct box {
++	struct box_layer *layer;
+ 	/**
+ 	 * Type of box.
+ 	 */
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -117,6 +117,7 @@
+ 	talloc_set_destructor(box, box_talloc_destructor);
+ 
+ 	box->type = BOX_INLINE;
++	box->layer = NULL;
+ 	box->flags = 0;
+ 	box->flags = style_owned ? (box->flags | STYLE_OWNED) : box->flags;
+ 	box->styles = styles;
+--- a/content/handlers/html/box_inspect.h
++++ b/content/handlers/html/box_inspect.h
+@@ -67,6 +67,11 @@
+  *	}
+  * \endcode
+  */
++void box_build_layers(struct box *root);
++bool box_layer_clip(const css_unit_ctx *units, const struct box_layer *layer, struct rect *clip);
++struct box *box_pick_layered(const css_unit_ctx *units, struct box *root, int x, int y);
++struct box *box_at_point_on_branch(const css_unit_ctx *units, struct box *box,
++		int x, int y, int *box_x, int *box_y, struct box *target);
+ struct box *box_at_point(const css_unit_ctx *unit_len_ctx, struct box *box, const int x, const int y, int *box_x, int *box_y);
+ 
+ 
+--- a/content/handlers/html/box_inspect.c
++++ b/content/handlers/html/box_inspect.c
+@@ -36,6 +36,8 @@
+ 
+ #include "html/private.h"
+ #include "html/box.h"
++#include "utils/talloc.h"
++#include <stdlib.h>
+ #include "html/box_inspect.h"
+ 
+ /**
+@@ -608,6 +610,195 @@
+ 	return NULL;
+ }
+ 
++
++/* CSS painting order (Appendix E). Positioned auto participates at level
++ * zero but does not isolate descendants with explicit stacking levels. */
++static bool box_layer_level(const struct box *b, int32_t *level, bool *context)
++{
++	if (!b->style || !b->node || !b->parent) return false;
++	unsigned pos = css_computed_position(b->style);
++	bool positioned = pos != CSS_POSITION_STATIC;
++	bool flex_item = b->parent->type == BOX_FLEX || b->parent->type == BOX_INLINE_FLEX;
++	int32_t z = 0;
++	bool explicit = (positioned || flex_item) &&
++			css_computed_z_index(b->style, &z) == CSS_Z_INDEX_SET;
++	css_fixed opacity = F_1;
++	css_computed_opacity(b->style, &opacity);
++	*context = explicit || pos == CSS_POSITION_FIXED || pos == CSS_POSITION_STICKY || opacity < F_1;
++	*level = explicit ? z : 0;
++	return positioned || *context;
++}
++
++static struct box *tree_next(struct box *b, struct box *root)
++{
++	if (b->children) return b->children;
++	while (b != root && !b->next) b = b->parent;
++	return b == root ? NULL : b->next;
++}
++
++static int compare_layers(const void *a, const void *b)
++{
++	const struct box_layer *l = *(struct box_layer *const *)a;
++	const struct box_layer *r = *(struct box_layer *const *)b;
++	if (l->owner != r->owner) return l->owner < r->owner ? -1 : 1;
++	if (l->level != r->level) return l->level < r->level ? -1 : 1;
++	/* Entries occupy one array in document order. */
++	return (l > r) - (l < r);
++}
++
++void box_build_layers(struct box *root)
++{
++	size_t count = 1;
++	int32_t level;
++	bool context;
++	if (root->layer) talloc_free(root->layer);
++	for (struct box *b = root; b; b = tree_next(b, root)) {
++		b->layer = NULL;
++		if (box_layer_level(b, &level, &context)) ++count;
++	}
++	if (count == 1) return;
++	struct box_layer *all = talloc_zero_array(root, struct box_layer, count);
++	if (!all) return;
++	struct box_layer **order = talloc_array(all, struct box_layer *, count - 1);
++	if (!order) { talloc_free(all); return; }
++	root->layer = all;
++	all->context = true;
++	all->box = root;
++	size_t used = 0;
++	for (struct box *b = tree_next(root, root); b; b = tree_next(b, root)) {
++		if (!box_layer_level(b, &level, &context)) continue;
++		struct box *p = b->parent;
++		while (!p->layer || !p->layer->context) p = p->parent;
++		struct box_layer *entry = all + used + 1;
++		entry->box = b;
++		entry->owner = p->layer;
++		entry->level = level;
++		entry->context = context;
++		b->layer = order[used++] = entry;
++	}
++	qsort(order, used, sizeof(*order), compare_layers);
++	for (size_t i = 0; i < used; i++) {
++		struct box_layer *owner = order[i]->owner;
++		if (!owner->count) owner->children = order + i;
++		++owner->count;
++	}
++}
++
++/* A promoted box still clips against scrolling ancestors in its original
++ * layout tree. box_coords includes their current scroll offsets. */
++bool box_layer_clip(const css_unit_ctx *units, const struct box_layer *layer, struct rect *clip)
++{
++	for (struct box *p = layer->box->parent; p != layer->owner->box; p = p->parent) {
++		if (!p->style) continue;
++		/* The CSS clip rectangle of an intervening out-of-flow ancestor
++		 * still applies after promoting its positioned descendant. */
++		css_computed_clip_rect cr;
++		unsigned position = css_computed_position(p->style);
++		if ((position == CSS_POSITION_ABSOLUTE || position == CSS_POSITION_FIXED) &&
++		    css_computed_clip(p->style, &cr) == CSS_CLIP_RECT) {
++			int x, y;
++			box_coords(p, &x, &y);
++			x -= p->border[LEFT].width;
++			y -= p->border[TOP].width;
++			if (!cr.left_auto) {
++				int edge = x + FIXTOINT(css_unit_len2device_px(p->style, units, cr.left, cr.lunit));
++				if (edge > clip->x0) clip->x0 = edge;
++			}
++			if (!cr.top_auto) {
++				int edge = y + FIXTOINT(css_unit_len2device_px(p->style, units, cr.top, cr.tunit));
++				if (edge > clip->y0) clip->y0 = edge;
++			}
++			if (!cr.right_auto) {
++				int edge = x + FIXTOINT(css_unit_len2device_px(p->style, units, cr.right, cr.runit));
++				if (edge < clip->x1) clip->x1 = edge;
++			}
++			if (!cr.bottom_auto) {
++				int edge = y + FIXTOINT(css_unit_len2device_px(p->style, units, cr.bottom, cr.bunit));
++				if (edge < clip->y1) clip->y1 = edge;
++			}
++		}
++		bool cx = css_computed_overflow_x(p->style) != CSS_OVERFLOW_VISIBLE;
++		bool cy = css_computed_overflow_y(p->style) != CSS_OVERFLOW_VISIBLE;
++		if (cx || cy) {
++			struct rect bounds;
++			box_bounds(p, &bounds);
++			if (cx && bounds.x0 > clip->x0) clip->x0 = bounds.x0;
++			if (cx && bounds.x1 < clip->x1) clip->x1 = bounds.x1;
++			if (cy && bounds.y0 > clip->y0) clip->y0 = bounds.y0;
++			if (cy && bounds.y1 < clip->y1) clip->y1 = bounds.y1;
++		}
++	}
++	return clip->x0 < clip->x1 && clip->y0 < clip->y1;
++}
++
++static struct box *pick_box(const css_unit_ctx *units, struct box *box, int x, int y);
++
++static struct box *pick_layer(const css_unit_ctx *units, struct box_layer *layer, int x, int y)
++{
++	struct rect p = {x,y,x + 1,y + 1};
++	return box_layer_clip(units, layer, &p) ? pick_box(units, layer->box, x, y) : NULL;
++}
++
++static struct box *pick_box(const css_unit_ctx *units, struct box *box, int x, int y)
++{
++	int left, top;
++	bool physical;
++	box_coords(box, &left, &top);
++	int px = x - left, py = y - top;
++	if (box->style && box->parent) {
++		if (css_computed_overflow_x(box->style) != CSS_OVERFLOW_VISIBLE &&
++		    (px < -box->border[LEFT].width ||
++		     px >= box->padding[LEFT] + box->width + box->padding[RIGHT] + box->border[RIGHT].width))
++			return NULL;
++		if (css_computed_overflow_y(box->style) != CSS_OVERFLOW_VISIBLE &&
++		    (py < -box->border[TOP].width ||
++		     py >= box->padding[TOP] + box->height + box->padding[BOTTOM] + box->border[BOTTOM].width))
++			return NULL;
++	}
++	if (!box_contains_point(units, box, px, py, &physical)) return NULL;
++	/* Visit foreground first. Floats are painted after ordinary children. */
++	struct box_layer *layer = box->layer;
++	size_t i = layer ? layer->count : 0;
++	struct box *hit;
++	while (i && layer->children[i-1]->level >= 0) {
++		if ((hit = pick_layer(units, layer->children[--i], x, y))) return hit;
++	}
++	/* The float chain is singly linked in paint order. */
++	struct box *float_hit = NULL;
++	for (struct box *c = box->float_children; c; c = c->next_float)
++		if (!c->layer && (hit = pick_box(units,c,x,y))) float_hit = hit;
++	if (float_hit) return float_hit;
++	for (struct box *c = box->last; c; c = c->prev)
++		if (!c->layer && !box_is_float(c) && (hit = pick_box(units,c,x,y))) return hit;
++	while (i) {
++		if ((hit = pick_layer(units, layer->children[--i], x, y))) return hit;
++	}
++	if (!physical || !box_visible(box) || box->type == BOX_INLINE_CONTAINER ||
++	    box->type == BOX_INLINE_END) return NULL;
++	return box;
++}
++
++struct box *box_pick_layered(const css_unit_ctx *units, struct box *root, int x, int y)
++{
++	/* Keep the cheaper existing iterator for documents without stacking. */
++	if (!root || !root->layer) return NULL;
++	struct box *target = pick_box(units, root, x, y);
++	return target ? target : root;
++}
++
++struct box *box_at_point_on_branch(const css_unit_ctx *units, struct box *box,
++		int x, int y, int *box_x, int *box_y, struct box *target)
++{
++	if (!target) return box_at_point(units, box, x, y, box_x, box_y);
++	if (target == box) return NULL;
++	while (target && target->parent != box) target = target->parent;
++	if (target) {
++		box_coords(target, box_x, box_y);
++		*box_x -= scrollbar_get_offset(target->scroll_x);
++		*box_y -= scrollbar_get_offset(target->scroll_y);
++	}
++	return target;
++}
+ 
+ /* Exported function documented in html/box.h */
+ struct box *box_find_by_id(struct box *box, lwc_string *id)
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -1235,6 +1235,7 @@
+ 		htmlc->unit_len_ctx.root_style = htmlc->layout->style;
+ 		layout_document(htmlc, width, height);
+ 	}
++	box_build_layers(htmlc->layout);
+ 	if (restyled && htmlc->bw) browser_window_create_iframes(htmlc->bw);
+ 	layout = htmlc->layout;
+ 
+@@ -1643,8 +1644,9 @@
+ 	struct box *next;
+ 	int box_x = 0, box_y = 0;
+ 
+-	while ((next = box_at_point(&html->unit_len_ctx, box, x, y,
+-			&box_x, &box_y)) != NULL) {
++	struct box *target = box_pick_layered(&html->unit_len_ctx, box, x, y);
++	while ((next = box_at_point_on_branch(&html->unit_len_ctx, box, x, y,
++			&box_x, &box_y, target)) != NULL) {
+ 		box = next;
+ 
+ 		/* hidden boxes are ignored */
+@@ -1724,8 +1726,9 @@
+ 
+ 	/* TODO: invert order; visit deepest box first */
+ 
+-	while ((next = box_at_point(&html->unit_len_ctx, box, x, y,
+-			&box_x, &box_y)) != NULL) {
++	struct box *target = box_pick_layered(&html->unit_len_ctx, box, x, y);
++	while ((next = box_at_point_on_branch(&html->unit_len_ctx, box, x, y,
++			&box_x, &box_y, target)) != NULL) {
+ 		box = next;
+ 
+ 		if (box->style && css_computed_visibility(box->style) ==
+@@ -1873,8 +1876,9 @@
+ 	int box_x = 0, box_y = 0;
+ 
+ 	/* Scan box tree for boxes that can handle drop */
+-	while ((next = box_at_point(&html->unit_len_ctx, box, x, y,
+-			&box_x, &box_y)) != NULL) {
++	struct box *target = box_pick_layered(&html->unit_len_ctx, box, x, y);
++	while ((next = box_at_point_on_branch(&html->unit_len_ctx, box, x, y,
++			&box_x, &box_y, target)) != NULL) {
+ 		box = next;
+ 
+ 		if (box->style &&
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -690,6 +690,8 @@
+ 	 */
+ 	box = html->layout;
+ 
++	struct box *target = box_pick_layered(&html->unit_len_ctx, box, x, y);
++
+ 	/* Consider the margins of the html page now */
+ 	box_x = box->margin[LEFT];
+ 	box_y = box->margin[TOP];
+@@ -818,7 +820,7 @@
+ 
+ 	next_box:
+ 		/* iterate to next box */
+-		box = box_at_point(&html->unit_len_ctx, box, x, y, &box_x, &box_y);
++		box = box_at_point_on_branch(&html->unit_len_ctx, box, x, y, &box_x, &box_y, target);
+ 	} while (box != NULL);
+ 
+ 	/* use of box_x, box_y, or content below this point is probably a
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -1238,6 +1238,36 @@
+  * \return true if successful, false otherwise
+  */
+ 
++static bool paint_layers(const html_content *html, struct box *box,
++		int xp, int yp, const struct rect *clip, float scale,
++		colour bg, const struct redraw_context *ctx, bool foreground)
++{
++	struct box_layer *scope = box->layer;
++	if (!scope || !scope->count) return true;
++	int bx, by;
++	box_coords(box, &bx, &by);
++	int dx = xp + box->x - bx, dy = yp + box->y - by;
++	for (size_t i = 0; i < scope->count; i++) {
++		struct box_layer *layer = scope->children[i];
++		if ((layer->level >= 0) != foreground) continue;
++		struct rect bounds = { INT_MIN / 2, INT_MIN / 2, INT_MAX / 2, INT_MAX / 2 };
++		if (!box_layer_clip(&html->unit_len_ctx, layer, &bounds)) continue;
++		struct rect r = *clip;
++		if (bounds.x0 != INT_MIN / 2 && (dx + bounds.x0) * scale > r.x0) r.x0 = (dx + bounds.x0) * scale;
++		if (bounds.y0 != INT_MIN / 2 && (dy + bounds.y0) * scale > r.y0) r.y0 = (dy + bounds.y0) * scale;
++		if (bounds.x1 != INT_MAX / 2 && (dx + bounds.x1) * scale < r.x1) r.x1 = (dx + bounds.x1) * scale;
++		if (bounds.y1 != INT_MAX / 2 && (dy + bounds.y1) * scale < r.y1) r.y1 = (dy + bounds.y1) * scale;
++		if (r.x1 <= r.x0 || r.y1 <= r.y0) continue;
++		struct box *c = layer->box;
++		int x, y;
++		box_coords(c, &x, &y);
++		if (ctx->plot->clip(ctx, &r) != NSERROR_OK ||
++		    !html_redraw_box(html, c, dx + x - c->x, dy + y - c->y, &r, scale, bg, ctx))
++			return false;
++	}
++	return ctx->plot->clip(ctx, clip) == NSERROR_OK;
++}
++
+ static bool html_redraw_box_children(const html_content *html, struct box *box,
+ 		int x_parent, int y_parent,
+ 		const struct rect *clip, float scale,
+@@ -1246,9 +1276,11 @@
+ {
+ 	struct box *c;
+ 
++	if (!paint_layers(html, box, x_parent, y_parent, clip, scale, current_background_color, ctx, false))
++		return false;
+ 	for (c = box->children; c; c = c->next) {
+ 
+-		if (c->type != BOX_FLOAT_LEFT && c->type != BOX_FLOAT_RIGHT)
++		if (!c->layer && c->type != BOX_FLOAT_LEFT && c->type != BOX_FLOAT_RIGHT)
+ 			if (!html_redraw_box(html, c,
+ 					x_parent + box->x -
+ 					scrollbar_get_offset(box->scroll_x),
+@@ -1259,7 +1291,7 @@
+ 				return false;
+ 	}
+ 	for (c = box->float_children; c; c = c->next_float)
+-		if (!html_redraw_box(html, c,
++		if (!c->layer && !html_redraw_box(html, c,
+ 				x_parent + box->x -
+ 				scrollbar_get_offset(box->scroll_x),
+ 				y_parent + box->y -
+@@ -1268,7 +1300,7 @@
+ 				ctx))
+ 			return false;
+ 
+-	return true;
++	return paint_layers(html, box, x_parent, y_parent, clip, scale, current_background_color, ctx, true);
+ }
+ 
+ /**
+--- a/content/handlers/javascript/duktape/computed_style.inc
++++ b/content/handlers/javascript/duktape/computed_style.inc
+@@ -43,7 +43,7 @@
+ 	unsigned value;
+ 	static const char *const positions[] = {"","static","relative","absolute","fixed","sticky"};
+ 	static const char *const visibility[] = {"","visible","hidden","collapse"};
+-	static const char *const overflow[] = {"","visible","hidden","scroll","auto"};
++	static const char *const overflow[] = {"","visible","hidden","scroll","auto","clip"};
+ 	switch (property) {
+ 	case CS_BACKGROUND:
+ 	case CS_COLOR:

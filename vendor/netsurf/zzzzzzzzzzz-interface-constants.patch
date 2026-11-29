@@ -1,0 +1,30 @@
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -675,6 +675,27 @@
+ 	/* ... p[idx] ... proto cons */
+ 	duk_insert(ctx, -2);
+ 	/* ... p[idx] ... cons proto */
++	/* WebIDL constants belong to both the prototype and interface object. */
++	duk_enum(ctx, -1, DUK_ENUM_OWN_PROPERTIES_ONLY);
++	while (duk_next(ctx, -1, false)) {
++		duk_dup(ctx, -1);
++		duk_get_prop_desc(ctx, -4, 0);
++		duk_get_prop_string(ctx, -1, "value");
++		if (duk_is_number(ctx, -1)) {
++			duk_get_prop_string(ctx, -2, "writable");
++			bool constant = !duk_to_boolean(ctx, -1);
++			duk_pop(ctx);
++			if (constant) {
++				duk_dup(ctx, -3);
++				duk_dup(ctx, -2);
++				duk_def_prop(ctx, -8, DUK_DEFPROP_HAVE_VALUE |
++					DUK_DEFPROP_CLEAR_WRITABLE | DUK_DEFPROP_SET_ENUMERABLE |
++					DUK_DEFPROP_CLEAR_CONFIGURABLE);
++			}
++		}
++		duk_pop_3(ctx);
++	}
++	duk_pop(ctx);
+ 	duk_put_prop_string(ctx, -2, "prototype");
+ 	/* ... p[idx] ... cons[proto] */
+ 	duk_put_prop_string(ctx, idx, name);

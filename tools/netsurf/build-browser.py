@@ -32,13 +32,35 @@ def pack_source(destination):
                   for name in ("quads-444.jpg", "prog-420.jpg", "prog-grey.jpg"))
     for folder in (HERE, APP, UI, ROOT / "tools/fixtures/netsurf", ROOT / "userland/include", ROOT / "vendor/netsurf", ROOT / "vendor/netsurf-runtime"):
         inputs.extend(path for path in folder.rglob("*") if path.is_file() and "__pycache__" not in path.parts)
-    with tarfile.open(destination, "w:xz", preset=2) as archive:
+    with tarfile.open(destination, "w:xz", preset=6) as archive:
         for path in sorted(inputs):
             entry = tarfile.TarInfo(path.relative_to(ROOT).as_posix())
             entry.size = path.stat().st_size
             entry.mode = 0o755 if path.suffix == ".py" else 0o644
             with path.open("rb") as source:
                 archive.addfile(entry, source)
+    # An installed package file is limited to 4 MiB. Keep a normal tar.xz
+    # whenever it fits, and ship every byte of larger archives in order.
+    limit = 4 * 1024 * 1024
+    old_parts = set(destination.parent.glob(destination.name + ".[0-9][0-9]"))
+    instructions = destination.parent / "SOURCE.txt"
+    if destination.stat().st_size > limit:
+        with destination.open("rb") as archive:
+            index = 0
+            while chunk := archive.read(limit):
+                part = destination.with_name(f"{destination.name}.{index:02d}")
+                part.write_bytes(chunk)
+                old_parts.discard(part)
+                index += 1
+        destination.unlink()
+        instructions.write_text(
+            "Reassemble and unpack the corresponding browser source on a build host with\n"
+            "cat source.tar.xz.[0-9][0-9] | tar -xJf -\n"
+        )
+    else:
+        instructions.unlink(missing_ok=True)
+    for part in old_parts:
+        part.unlink()
 
 
 def build(destination, version, core=ROOT / "obj/netsurf-core", sdk=ROOT / "obj/netsurf-sdk"):
@@ -111,7 +133,12 @@ def build(destination, version, core=ROOT / "obj/netsurf-core", sdk=ROOT / "obj/
         copy(sources / name / "COPYING", notices / ("COPYING-" + name))
     copy(core / "zlib-1.4/LICENSE", notices / "LICENSE-zlib")
     copy(core / "jpeg-10/README", notices / "README-IJG")
+    copy(ROOT / "vendor/netsurf/quickjs-regexp/LICENSE", notices / "LICENSE-QuickJS")
     copy(ROOT / "vendor/netsurf/LICENSE-Duktape.txt", notices / "LICENSE-Duktape.txt")
+    copy(ROOT / "vendor/netsurf/LICENSE-core-js", notices / "LICENSE-core-js")
+    copy(ROOT / "vendor/netsurf/LICENSE-public-suffix", notices / "LICENSE-public-suffix")
+    copy(ROOT / "vendor/netsurf/LICENSE-custom-elements", notices / "LICENSE-custom-elements")
+    copy(ROOT / "vendor/netsurf/nanosvg/LICENSE.txt", notices / "LICENSE-NanoSVG")
     copy(sources / "nsgenbind/COPYING", notices / "COPYING-nsgenbind")
     copy(ROOT / "vendor/netsurf/NOTICE-JPEG", notices / "NOTICE-JPEG")
     for name in ("LICENSE", "TRADEMARK"):

@@ -1,0 +1,319 @@
+--- a/content/handlers/javascript/duktape/Window.bnd
++++ b/content/handlers/javascript/duktape/Window.bnd
+@@ -360,7 +360,7 @@
+ 	priv->requests = NULL;
+ 	priv->request_sequence = 0;
+ 	duk_push_array(ctx);
+-	duk_push_c_function(ctx, page_fetch_begin, 4);
++	duk_push_c_function(ctx, page_fetch_begin, 5);
+ 	duk_put_prop_index(ctx, -2, 0);
+ 	duk_push_c_function(ctx, page_fetch_abort, 1);
+ 	duk_put_prop_index(ctx, -2, 1);
+--- a/content/handlers/javascript/duktape/polyfill.js
++++ b/content/handlers/javascript/duktape/polyfill.js
+@@ -203,7 +203,7 @@
+     }
+     return response(status,"",false,bytes,h,text,empty);
+   }
+-  function response(status, url, redirected, bytes, fields, reason, empty) {
++  function response(status, url, redirected, bytes, fields, reason, empty, cors) {
+     var r = Object.create(Response.prototype), h = new Headers(), used = false;
+     var synthetic = fields instanceof Headers;
+     if (synthetic) h = new Headers(fields);
+@@ -214,7 +214,7 @@
+     if (!synthetic) h.delete = h.set = h.append = function(){ throw TypeError("Immutable response headers"); };
+     Object.defineProperties(r, {
+       status:{value:status}, statusText:{value:synthetic ? reason : latin1(reason)}, ok:{value:status>=200 && status<=299},
+-      url:{value:url.split("#")[0]}, redirected:{value:redirected}, type:{value:synthetic ? "default" : "basic"},
++      url:{value:url.split("#")[0]}, redirected:{value:redirected}, type:{value:synthetic ? "default" : cors ? "cors" : "basic"},
+       headers:{value:h}, bodyUsed:{get:function(){return used;}}
+     });
+     function consume(action) {
+@@ -231,7 +231,7 @@
+     r.json = function(){return consume(function(b){return JSON.parse(binding[3](b));});};
+     r.clone = function(){
+       if (used) throw TypeError("Body already used");
+-      return response(status,url,redirected,new Uint8Array(new Uint8Array(bytes)).buffer,synthetic?h:fields,reason,empty);
++      return response(status,url,redirected,new Uint8Array(new Uint8Array(bytes)).buffer,synthetic?h:fields,reason,empty,cors);
+     };
+     return r;
+   }
+@@ -251,13 +251,13 @@
+       if(typeof target.onabort==="function") target.onabort.call(target,ev);
+     };
+   }
+-  binding[2](function(id,status,url,redirected,bytes,fields,reason) {
++  binding[2](function(id,status,url,redirected,bytes,fields,reason,cors) {
+     var entry=pending[id];
+     if (!entry) return;
+     delete pending[id]; entry.cleanup();
+     try {
+       if (status===null) throw TypeError("Fetch failed");
+-      entry.resolve(response(status,url,redirected,bytes,fields,reason));
++      entry.resolve(response(status,url,redirected,bytes,fields,reason,false,cors));
+     } catch(e) { entry.reject(e); }
+   });
+   function fetch(input, init) {
+@@ -266,6 +266,7 @@
+       var method=String(init.method || "GET").toUpperCase(), body=init.body, h=new Headers(init.headers);
+       var url=String(input), signal=init.signal, redirect=init.redirect || "follow";
+       if (init.integrity || (init.mode && init.mode!=="same-origin" && init.mode!=="cors") ||
++          (init.credentials && init.credentials!=="omit" && init.credentials!=="same-origin") ||
+           (redirect!=="follow" && redirect!=="error"))
+         throw TypeError("Unsupported fetch policy");
+       if (signal && signal.aborted) throw signal.reason === undefined ? abortError() : signal.reason;
+@@ -284,7 +285,7 @@
+         if(k!=="accept" && !(method==="POST" && k==="content-type"))
+           throw TypeError("Unsupported request header");
+       });
+-      var id=binding[0](url,body,h.get("accept")===null?"*/*":h.get("accept"),redirect==="follow");
++      var id=binding[0](url,body,h.get("accept")===null?"*/*":h.get("accept"),redirect==="follow",init.mode!=="same-origin");
+       function cancel(){
+         if (!pending[id]) return;
+         delete pending[id]; binding[1](id); cleanup();
+--- a/content/handlers/javascript/duktape/window_fetch.inc
++++ b/content/handlers/javascript/duktape/window_fetch.inc
+@@ -19,11 +19,11 @@
+ 	duk_context *ctx;
+ 	struct fetch *transfer;
+ 	nsurl *url;
+-	char *accept, *post;
+-	struct fetch_bytes body, headers, status_text;
++	char *accept, *post, *origin;
++	struct fetch_bytes body, headers, status_text, expose;
+ 	unsigned id, redirects;
+ 	int status;
+-	bool follow, failed;
++	bool follow, failed, permit_cors, cors, opaque_origin, acao_seen, acao_allowed;
+ };
+ 
+ static bool fetch_append(struct fetch_bytes *b, const void *data, size_t len, size_t limit)
+@@ -43,17 +43,22 @@
+ 	return true;
+ }
+ 
+-static bool page_fetch_allowed(window_private_t *w, nsurl *url)
++#define ORIGIN_COMPONENTS (NSURL_SCHEME | NSURL_HOST | NSURL_PORT)
++
++static bool page_fetch_allowed(window_private_t *w, nsurl *url, bool permit_cors)
+ {
+ 	html_content *html = w->htmlc;
+ 	if (w->closed_down || !html->enable_scripting || html->script_policy_seen ||
+ 	    html->header_script_policy == HTML_SCRIPT_POLICY_UNSUPPORTED ||
+ 	    html->header_script_policy == HTML_SCRIPT_POLICY_TRUSTED_TYPES) return false;
+-	enum nsurl_scheme_type scheme = nsurl_get_scheme_type(url);
++	nsurl *document = content_get_url(&html->base);
++	enum nsurl_scheme_type source = nsurl_get_scheme_type(document), scheme = nsurl_get_scheme_type(url);
++	if (source != NSURL_SCHEME_HTTP && source != NSURL_SCHEME_HTTPS) return false;
++	if (source == NSURL_SCHEME_HTTPS && scheme == NSURL_SCHEME_HTTP) return false;
+ 	return (scheme == NSURL_SCHEME_HTTPS ||
+ 	        (scheme == NSURL_SCHEME_HTTP && !urldb_get_hsts_enabled(url))) &&
+ 	        !nsurl_has_component(url, NSURL_USERNAME) && !nsurl_has_component(url, NSURL_PASSWORD) &&
+-	        nsurl_compare(content_get_url(&html->base), url, NSURL_SCHEME | NSURL_HOST | NSURL_PORT);
++	        (permit_cors || nsurl_compare(document, url, ORIGIN_COMPONENTS));
+ }
+ 
+ static void page_fetch_unlink(struct page_fetch *r)
+@@ -74,6 +79,8 @@
+ 	free(r->status_text.data);
+ 	free(r->accept);
+ 	free(r->post);
++	free(r->origin);
++	free(r->expose.data);
+ 	free(r);
+ }
+ 
+@@ -102,7 +109,8 @@
+ 		fetch_push_bytes(ctx, &r->body);
+ 		fetch_push_bytes(ctx, &r->headers);
+ 		fetch_push_bytes(ctx, &r->status_text);
+-		(void)dukky_pcall(ctx, 7, true);
++		duk_push_boolean(ctx, r->cors);
++		(void)dukky_pcall(ctx, 8, true);
+ 	}
+ 	return 0;
+ }
+@@ -113,7 +121,7 @@
+ 	jsthread *thread = dukky_hold_callback(r->ctx);
+ 	page_fetch_unlink(r);
+ 	if (thread) {
+-		if (!page_fetch_allowed(r->owner, r->url)) r->failed = true;
++		if (!page_fetch_allowed(r->owner, r->url, r->permit_cors)) r->failed = true;
+ 		/* All Duktape allocations, including copying the response, may hit
+ 		 * the document's interpreter budget. A small rejection still fits. */
+ 		if (duk_safe_call(r->ctx, page_fetch_dispatch, r, 0, 0) != DUK_EXEC_SUCCESS && !r->failed) {
+@@ -136,9 +144,53 @@
+ 
+ static bool page_fetch_start_transfer(struct page_fetch *r)
+ {
+-	const char *headers[] = {r->accept, NULL};
++	const char *headers[] = {r->accept, r->cors ? (r->opaque_origin ? "Origin: null" : r->origin) : NULL, NULL};
+ 	return fetch_start(r->url, content_get_url(&r->owner->htmlc->base), page_fetch_receive,
+ 	                   r, false, r->post, NULL, false, false, headers, &r->transfer) == NSERROR_OK;
++}
++
++static bool field_is(const uint8_t *p, size_t n, const char *name)
++{
++	return n == strlen(name) && !strncasecmp((const char *)p, name, n);
++}
++
++/* The caller is credentialless. A wildcard in Expose-Headers can expose
++ * any field except the forbidden cookie fields, removed when received. */
++static bool page_fetch_exposed(struct page_fetch *r, const uint8_t *name, size_t n)
++{
++	static const char *const safe[] = {"Cache-Control","Content-Language","Content-Length",
++	                                  "Content-Type","Expires","Last-Modified","Pragma"};
++	for (size_t i = 0; i < sizeof(safe)/sizeof(*safe); i++) if (field_is(name,n,safe[i])) return true;
++	for (size_t at = 0; at < r->expose.length;) {
++		const uint8_t *p = r->expose.data;
++		size_t end = at;
++		while (end < r->expose.length && p[end] != ',') end++;
++		size_t from = at, to = end;
++		while (from < to && (p[from] == ' ' || p[from] == '\t')) from++;
++		while (to > from && (p[to-1] == ' ' || p[to-1] == '\t')) to--;
++		if ((to-from == 1 && p[from] == '*') ||
++		    (to-from == n && !strncasecmp((const char *)p+from,(const char *)name,n))) return true;
++		at = end + 1;
++	}
++	return false;
++}
++
++static void page_fetch_filter_headers(struct page_fetch *r)
++{
++	size_t out = 0;
++	for (size_t at = 0; at < r->headers.length;) {
++		uint8_t *s = r->headers.data + at;
++		uint8_t *end = memchr(s, '\n', r->headers.length-at);
++		if (!end) break;
++		size_t bytes = (size_t)(end-s) + 1;
++		uint8_t *colon = memchr(s, ':', bytes);
++		if (colon && page_fetch_exposed(r, s, (size_t)(colon-s))) {
++			memmove(r->headers.data+out, s, bytes);
++			out += bytes;
++		}
++		at += bytes;
++	}
++	r->headers.length = out;
+ }
+ 
+ static bool page_fetch_header(struct page_fetch *r, const uint8_t *s, size_t size)
+@@ -151,6 +203,29 @@
+ 	const uint8_t *colon = memchr(s, ':', size);
+ 	if (!colon) return true;
+ 	size_t n = (size_t)(colon - s);
++	if (r->cors) {
++		const uint8_t *v = colon + 1, *end = s + size;
++		while (v < end && (*v == ' ' || *v == '\t')) ++v;
++		while (v < end && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
++		size_t length = (size_t)(end-v);
++		if (field_is(s, n, "Access-Control-Allow-Origin")) {
++			const char *origin = r->opaque_origin ? "null" : r->origin + 8;
++			r->acao_allowed = !r->acao_seen && ((length == 1 && *v == '*') ||
++				(length == strlen(origin) && !memcmp(v, origin, length)));
++			r->acao_seen = true;
++		} else if (field_is(s, n, "Access-Control-Expose-Headers")) {
++			bool word = false, trailing_space = false;
++			for (size_t i = 0; i < length; i++) {
++				unsigned char c = v[i];
++				if (c == ',') { word = trailing_space = false; continue; }
++				if (c == ' ' || c == '\t') { trailing_space = word; continue; }
++				if (trailing_space || (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
++				    !(c >= '0' && c <= '9') && !strchr("!#$%&'*+-.^_`|~", c))) return false;
++				word = true;
++			}
++			if (!fetch_append(&r->expose, v, length, 4096) || !fetch_append(&r->expose, ",", 1, 4096)) return false;
++		}
++	}
+ 	/* Forbidden response headers must never be copied into the interpreter. */
+ 	if ((n == 10 && !strncasecmp((const char *)s, "set-cookie", 10)) ||
+ 	    (n == 11 && !strncasecmp((const char *)s, "set-cookie2", 11))) return true;
+@@ -166,7 +241,7 @@
+ 		const uint8_t *p = msg->data.header_or_data.buf;
+ 		size_t n = msg->data.header_or_data.len;
+ 		bool ok = msg->type == FETCH_HEADER ? page_fetch_header(r, p, n) :
+-			fetch_append(&r->body, p, n, PAGE_FETCH_BODY);
++			((!r->cors || r->acao_allowed) && fetch_append(&r->body, p, n, PAGE_FETCH_BODY));
+ 		if (ok) return;
+ 		fetch_abort(r->transfer);
+ 		r->failed = true;
+@@ -176,15 +251,20 @@
+ 		int status = fetch_http_code(r->transfer);
+ 		r->transfer = NULL;
+ 		nsurl *next = NULL;
+-		if (r->follow && r->redirects < PAGE_FETCH_REDIRECTS &&
++		if (r->follow && (!r->cors || r->acao_allowed) && r->redirects < PAGE_FETCH_REDIRECTS &&
+ 		    nsurl_join(r->url, msg->data.redirect, &next) == NSERROR_OK &&
+-		    page_fetch_allowed(r->owner, next)) {
++		    page_fetch_allowed(r->owner, next, r->permit_cors)) {
++			if (r->cors && !nsurl_compare(r->url, next, ORIGIN_COMPONENTS))
++				r->opaque_origin = true;
++			r->cors |= !nsurl_compare(content_get_url(&r->owner->htmlc->base), next, ORIGIN_COMPONENTS);
+ 			nsurl_unref(r->url);
+ 			r->url = next;
+ 			++r->redirects;
+ 			/* Keep only the final response, including on a fetcher that
+ 			 * reported redirect headers before FETCH_REDIRECT. */
+ 			r->headers.length = r->status_text.length = r->body.length = 0;
++			r->acao_seen = r->acao_allowed = false;
++			r->expose.length = 0;
+ 			if (r->post && (status == 301 || status == 302 || status == 303)) {
+ 				page_fetch_post_bytes -= strlen(r->post);
+ 				free(r->post);
+@@ -198,6 +278,10 @@
+ 	case FETCH_FINISHED:
+ 	case FETCH_NOTMODIFIED:
+ 		r->status = fetch_http_code(r->transfer);
++		if (r->cors) {
++			if (!r->acao_allowed) r->failed = true;
++			else page_fetch_filter_headers(r);
++		}
+ 		break;
+ 	case FETCH_PROGRESS:
+ 	case FETCH_CERTS:
+@@ -229,6 +313,7 @@
+ 	const char *post = duk_is_null(ctx, 1) ? NULL : dukky_utf8_argument(ctx, 1, &postlen);
+ 	const char *accept = duk_require_lstring(ctx, 2, &acceptlen);
+ 	bool follow = duk_require_boolean(ctx, 3);
++	bool permit_cors = duk_require_boolean(ctx, 4) && post == NULL && acceptlen <= 128;
+ 	unsigned live = 0;
+ 	size_t queued_post = 0;
+ 	for (struct page_fetch *p = w->requests; p; p = p->next) {
+@@ -239,13 +324,15 @@
+ 	    postlen > PAGE_FETCH_GLOBAL_POST - page_fetch_post_bytes || len > 4096 || memchr(s, 0, len) ||
+ 	    postlen > 65536 || postlen > 1024 * 1024 - queued_post || (post && memchr(post, 0, postlen)) || acceptlen > 1024)
+ 		return duk_error(ctx, DUK_ERR_TYPE_ERROR, "Fetch request exceeds supported limits");
+-	for (size_t i = 0; i < acceptlen; i++)
++	for (size_t i = 0; i < acceptlen; i++) {
+ 		if ((unsigned char)accept[i] < 32 || (unsigned char)accept[i] > 126)
+ 			return duk_error(ctx, DUK_ERR_TYPE_ERROR, "Invalid Accept header");
++		if (strchr("\"():<>?@[\\]{}", accept[i])) permit_cors = false;
++	}
+ 	nsurl *url = NULL;
+-	if (nsurl_join(w->htmlc->base_url, s, &url) != NSERROR_OK || !page_fetch_allowed(w, url)) {
++	if (nsurl_join(w->htmlc->base_url, s, &url) != NSERROR_OK || !page_fetch_allowed(w, url, permit_cors)) {
+ 		if (url) nsurl_unref(url);
+-		return duk_error(ctx, DUK_ERR_TYPE_ERROR, "Fetch requires an allowed same-origin HTTP URL");
++		return duk_error(ctx, DUK_ERR_TYPE_ERROR, "URL or request policy disallows Fetch");
+ 	}
+ 	struct page_fetch *r = calloc(1, sizeof(*r));
+ 	if (!r) {
+@@ -256,6 +343,19 @@
+ 	r->ctx = ctx;
+ 	r->owner = w;
+ 	r->follow = follow;
++	nsurl *document = content_get_url(&w->htmlc->base);
++	r->permit_cors = permit_cors;
++	r->cors = !nsurl_compare(document, url, ORIGIN_COMPONENTS);
++	if (permit_cors) {
++		char *serialized = NULL;
++		size_t n = 0;
++		if (nsurl_get(document, ORIGIN_COMPONENTS, &serialized, &n) == NSERROR_OK && n <= 512) {
++			r->origin = malloc(n + sizeof("Origin: "));
++			if (r->origin) snprintf(r->origin, n + sizeof("Origin: "), "Origin: %s", serialized);
++		}
++		free(serialized);
++		if (!r->origin) { page_fetch_free(r); return duk_error(ctx, DUK_ERR_TYPE_ERROR, "Invalid page origin"); }
++	}
+ 	r->post = post ? strdup(post) : NULL;
+ 	r->accept = malloc(acceptlen + sizeof("Accept: "));
+ 	if (r->accept) {

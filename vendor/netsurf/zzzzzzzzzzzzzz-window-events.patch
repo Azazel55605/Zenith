@@ -1,0 +1,133 @@
+--- a/content/handlers/javascript/duktape/dukky.h
++++ b/content/handlers/javascript/duktape/dukky.h
+@@ -52,4 +52,5 @@
+ bool dukky_event_passive(duk_context *ctx, dom_event *event);
+ duk_ret_t dukky_create_script_event(duk_context *ctx, dom_document *doc, bool custom);
++dom_node *dukky_window_event_target(duk_context *ctx);
+ void dukky_push_event(duk_context *ctx, dom_event *evt);
+ bool dukky_event_target_push_listeners(duk_context *ctx, bool dont_create);
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -98,4 +98,6 @@
+ 	unsigned job_head, job_count;
+ 	dom_document *document;
++	dom_node *window_target;
++	dom_event *window_load;
+ 	bool jobs_scheduled;
+ 	jsheap *heap; /**< The heap this thread belongs to */
+@@ -749,4 +751,5 @@
+ 	else duk_push_null(ctx);
+ 	if (duk_is_undefined(ctx, -1)) { duk_pop(ctx); duk_push_null(ctx); }
++	if (!dukky_heap(ctx)->owner) return DUK_RET_ERROR;
+ 	int result = dukky_create_script_event(ctx, dukky_heap(ctx)->owner->document, custom);
+ 	if (result < 0) return result;
+@@ -1189,4 +1192,17 @@
+ 	heap->inline_handlers_allowed = html_allows_inline_handlers(doc_priv);
+ 	ret->document = (dom_document *)dom_node_ref(((html_content *)doc_priv)->document);
++	dom_document_fragment *target = NULL;
++	if (dom_document_create_document_fragment(ret->document, &target) != DOM_NO_ERR) {
++		dom_node_unref(ret->document);
++		free(ret);
++		return NSERROR_NOMEM;
++	}
++	ret->window_target = (dom_node *)target;
++	dom_document_set_window_target(ret->document, ret->window_target);
++	duk_get_global_string(ret->ctx, NODE_MAGIC);
++	duk_push_pointer(ret->ctx, target);
++	duk_push_global_object(ret->ctx);
++	duk_put_prop(ret->ctx, -3);
++	duk_pop(ret->ctx);
+ 	heap->owner = ret;
+ 	heap->live_threads++;
+@@ -1213,4 +1229,5 @@
+ 		thread->jobs_scheduled = false;
+ 	}
++	if (thread->document) dom_document_set_window_target(thread->document, NULL);
+ 	if (thread->document)
+                 dom_document_set_observer_hook(thread->document, 0, NULL, NULL);
+@@ -1245,4 +1262,5 @@
+         if (thread->document) {
+                 dom_document_set_observer_hook(thread->document, 0, NULL, NULL);
++                dom_node_unref(thread->window_target);
+                 dom_node_unref(thread->document);
+         }
+@@ -1688,4 +1706,15 @@
+ }
+ 
++dom_node *dukky_window_event_target(duk_context *ctx)
++{
++	jsthread *owner = dukky_heap(ctx)->owner;
++	if (!owner || owner->heap->closed) return NULL;
++	duk_push_this(ctx);
++	duk_push_global_object(ctx);
++	bool window = duk_strict_equals(ctx, -1, -2);
++	duk_pop_2(ctx);
++	return window ? owner->window_target : NULL;
++}
++
+ bool dukky_event_passive(duk_context *ctx, dom_event *event)
+ {
+@@ -1732,5 +1761,5 @@
+ 	 */
+ 	bool capturing = dom_event_is_capturing(evt);
+-	if (capturing) goto handle_extras;
++	if (capturing || dukky_heap(ctx)->owner->window_load == evt) goto handle_extras;
+ 
+ 	/* ... */
+@@ -1744,5 +1773,5 @@
+ 	/* ... node */
+ 	if (dukky_get_current_value_of_event_handler(
+-		    ctx, name, (dom_event_target *)targ) == false) {
++		    ctx, name, (dom_node *)targ == dukky_heap(ctx)->owner->window_target ? NULL : targ) == false) {
+ 		/* ... */
+ 		goto handle_extras;
+@@ -2139,4 +2168,16 @@
+ 	}
+ 	dukky_enter_thread(thread);
++	/* Window load listeners share the native dispatch path. Preserve the
++	 * legacy body/window onload handling below. */
++	thread->window_load = evt;
++	bool success;
++	dom_event_target_dispatch_event(thread->window_target, evt, &success);
++	thread->window_load = NULL;
++	if (thread->heap->closed) {
++		js_event_cleanup(thread, evt);
++		dom_event_unref(evt);
++		dukky_leave_thread(thread);
++		return true;
++	}
+ 	/* ... */
+ 	duk_get_global_string(CTX, HANDLER_MAGIC);
+--- a/content/handlers/javascript/duktape/EventTarget.bnd
++++ b/content/handlers/javascript/duktape/EventTarget.bnd
+@@ -168,5 +168,6 @@
+ 	/* type callback type this(=EventTarget) */
+ 	dukky_event_target_push_listeners(ctx, false);
+-	if (priv->is_node) {
++	dom_node *receiver = priv->is_node ? ((node_private_t *)priv)->node : dukky_window_event_target(ctx);
++	if (receiver) {
+ 		/* Take a moment to register a JS callback */
+ 		duk_size_t ev_ty_l;
+@@ -181,5 +182,5 @@
+ 		}
+ 		dukky_register_event_listener_for(
+-			ctx, (dom_element *)((node_private_t *)priv)->node,
++			ctx, (dom_element *)receiver,
+ 			ev_ty_s,
+ 			!!(flags & ELF_CAPTURE));
+@@ -267,6 +268,6 @@
+ 	if (dom_event_set_is_trusted(evt, false) != DOM_NO_ERR) return 0;
+ 
+-	/** \todo work out how to dispatch against non-node things */
+-	if (priv->is_node == false) return 0;
++	dom_node *receiver = priv->is_node ? ((node_private_t *)priv)->node : dukky_window_event_target(ctx);
++	if (!receiver) return 0;
+ 
+ 	bool success;
+@@ -279,5 +280,5 @@
+ 	duk_put_prop(ctx, -4);
+ 	exc = dom_event_target_dispatch_event(
+-		((node_private_t *)priv)->node,
++		receiver,
+ 		evt,
+ 		&success);

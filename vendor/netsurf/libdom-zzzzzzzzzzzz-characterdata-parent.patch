@@ -1,0 +1,15 @@
+--- a/src/events/dispatch.c
++++ b/src/events/dispatch.c
+@@ -229,6 +229,12 @@
+ 	dom_string *type = NULL;
+ 	dom_exception err;
+ 
++	/* Detached character data has no enclosing subtree to notify. */
++	if (et == NULL) {
++		*success = true;
++		return DOM_NO_ERR;
++	}
++
+ 	err = dom_create_internal_mutation(doc, &evt);
+ 	if (err != DOM_NO_ERR)
+ 		return err;

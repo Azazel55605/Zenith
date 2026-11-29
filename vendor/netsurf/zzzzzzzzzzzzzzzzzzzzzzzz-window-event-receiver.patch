@@ -1,0 +1,57 @@
+--- a/content/handlers/javascript/duktape/EventTarget.bnd
++++ b/content/handlers/javascript/duktape/EventTarget.bnd
+@@ -164,7 +164,7 @@
+ 	/* type callback */
+ 	duk_dup(ctx, -2);
+ 	/* type callback type */
+-	duk_push_this(ctx);
++	dukky_event_target_this(ctx);
+ 	/* type callback type this(=EventTarget) */
+ 	dukky_event_target_push_listeners(ctx, false);
+ 	dom_node *receiver = priv->is_node ? ((node_private_t *)priv)->node : dukky_window_event_target(ctx);
+@@ -220,7 +220,7 @@
+ 	/* type callback */
+ 	duk_dup(ctx, -2);
+ 	/* type callback type */
+-	duk_push_this(ctx);
++	dukky_event_target_this(ctx);
+ 	/* type callback type this(=EventTarget) */
+ 	if (dukky_event_target_push_listeners(ctx, true)) {
+ 		/* nothing to do because the listener wasn't there at all */
+--- a/content/handlers/javascript/duktape/dukky.h
++++ b/content/handlers/javascript/duktape/dukky.h
+@@ -53,6 +53,7 @@
+ duk_ret_t dukky_dom_query(duk_context *ctx, dom_node *root, enum dukky_query method);
+ bool dukky_event_passive(duk_context *ctx, dom_event *event);
+ duk_ret_t dukky_create_script_event(duk_context *ctx, dom_document *doc, bool custom);
++void dukky_event_target_this(duk_context *ctx);
+ dom_node *dukky_window_event_target(duk_context *ctx);
+ void dukky_push_event(duk_context *ctx, dom_event *evt);
+ bool dukky_event_target_push_listeners(duk_context *ctx, bool dont_create);
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -1912,11 +1912,23 @@
+ 	return status;
+ }
+ 
++/* Web IDL uses this realm's global for an unbound EventTarget operation. */
++void dukky_event_target_this(duk_context *ctx)
++{
++	duk_push_this(ctx);
++	if (duk_is_null_or_undefined(ctx, -1)) {
++		duk_pop(ctx);
++		duk_push_global_object(ctx);
++	}
++	if (!dukky_instanceof(ctx, -1, PROTO_NAME(EVENTTARGET)))
++		duk_type_error(ctx, "Invalid EventTarget receiver");
++}
++
+ dom_node *dukky_window_event_target(duk_context *ctx)
+ {
+ 	jsthread *owner = dukky_heap(ctx)->owner;
+ 	if (!owner || owner->heap->closed) return NULL;
+-	duk_push_this(ctx);
++	dukky_event_target_this(ctx);
+ 	duk_push_global_object(ctx);
+ 	bool window = duk_strict_equals(ctx, -1, -2);
+ 	duk_pop_2(ctx);

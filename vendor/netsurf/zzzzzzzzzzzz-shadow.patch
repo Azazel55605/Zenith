@@ -1,0 +1,814 @@
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -41,6 +41,7 @@
+ #include "desktop/gui_internal.h"
+ 
+ #include "html/private.h"
++#include "html/css.h"
+ #include "html/object.h"
+ #include "html/html.h"
+ #include "html/interaction.h"
+@@ -138,7 +139,7 @@
+ 	dom_node_type type;
+ 	dom_exception err;
+ 
+-	err = dom_node_get_parent_node(n, &parent);
++	err = dom_flat_parent(n, &parent);
+ 	if (err != DOM_NO_ERR)
+ 		return false;
+ 
+@@ -179,7 +180,7 @@
+ 
+ 		/* Find ancestor node containing parent box */
+ 		while (true) {
+-			err = dom_node_get_parent_node(current_node,
++			err = dom_flat_parent(current_node,
+ 					&parent_node);
+ 			if (err != DOM_NO_ERR || parent_node == NULL)
+ 				break;
+@@ -207,7 +208,7 @@
+ 		while (true) {
+ 			struct box *b;
+ 
+-			err = dom_node_get_parent_node(current_node,
++			err = dom_flat_parent(current_node,
+ 					&parent_node);
+ 			if (err != DOM_NO_ERR || parent_node == NULL) {
+ 				if (current_node != n)
+@@ -293,7 +294,11 @@
+ 	}
+ 
+ 	/* Populate selection context */
+-	ctx.ctx = c->select_ctx;
++	ctx.ctx = html_css_for_node(c, n);
++	if (!ctx.ctx) {
++		if (inline_style) css_stylesheet_destroy(inline_style);
++		return NULL;
++	}
+ 	ctx.quirks = (c->quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL);
+ 	ctx.base_url = c->base_url;
+ 	ctx.universal = c->universal;
+@@ -894,24 +899,16 @@
+ next_node(dom_node *n, html_content *content, bool convert_children)
+ {
+ 	dom_node *next = NULL;
+-	bool has_children;
+ 	dom_exception err;
+ 
+-	err = dom_node_has_child_nodes(n, &has_children);
+-	if (err != DOM_NO_ERR) {
++	if (convert_children && dom_flat_first_child(n, &next) != DOM_NO_ERR) {
+ 		dom_node_unref(n);
+ 		return NULL;
+ 	}
+-
+-	if (convert_children && has_children) {
+-		err = dom_node_get_first_child(n, &next);
+-		if (err != DOM_NO_ERR) {
+-			dom_node_unref(n);
+-			return NULL;
+-		}
++	if (next) {
+ 		dom_node_unref(n);
+ 	} else {
+-		err = dom_node_get_next_sibling(n, &next);
++		err = dom_flat_next_sibling(n, &next);
+ 		if (err != DOM_NO_ERR) {
+ 			dom_node_unref(n);
+ 			return NULL;
+@@ -929,7 +926,7 @@
+ 				dom_node *parent = NULL;
+ 				dom_node *parent_next = NULL;
+ 
+-				err = dom_node_get_parent_node(n, &parent);
++				err = dom_flat_parent(n, &parent);
+ 				if (err != DOM_NO_ERR) {
+ 					dom_node_unref(n);
+ 					return NULL;
+@@ -937,7 +934,7 @@
+ 
+ 				assert(parent != NULL);
+ 
+-				err = dom_node_get_next_sibling(parent,
++				err = dom_flat_next_sibling(parent,
+ 						&parent_next);
+ 				if (err != DOM_NO_ERR) {
+ 					dom_node_unref(parent);
+@@ -964,7 +961,7 @@
+ 			if (box_is_root(n) == false) {
+ 				dom_node *parent = NULL;
+ 
+-				err = dom_node_get_parent_node(n, &parent);
++				err = dom_flat_parent(n, &parent);
+ 				if (err != DOM_NO_ERR) {
+ 					dom_node_unref(n);
+ 					return NULL;
+@@ -972,7 +969,7 @@
+ 
+ 				assert(parent != NULL);
+ 
+-				err = dom_node_get_next_sibling(parent, &next);
++				err = dom_flat_next_sibling(parent, &next);
+ 				if (err != DOM_NO_ERR) {
+ 					dom_node_unref(parent);
+ 					dom_node_unref(n);
+@@ -1441,6 +1438,7 @@
+ 
+ 	c->old_objects = c->object_list;
+ 	c->object_list = NULL;
++	html_css_clear_shadow_context(c);
+ 	c->rebuilding_boxes = true;
+ 	c->bctx = arena;
+ 	c->layout = NULL;
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -274,6 +274,7 @@
+ 			case CONTENT_STATUS_DONE:
+ 				/* The selector stores a borrowed sheet. Detach it before
+ 				 * releasing the handle when script replaces a live style. */
++				html_css_clear_shadow_context(c);
+ 				if (c->select_ctx)
+ 					css_select_ctx_remove_sheet(c->select_ctx,
+ 						nscss_get_stylesheet(s->sheet));
+@@ -603,8 +604,8 @@
+ 
+ 
+ /* exported function documented in html/css.h */
+-nserror
+-html_css_new_selection_context(html_content *c, css_select_ctx **ret_select_ctx)
++static nserror
++scoped_selection(html_content *c, dom_node *scope, css_select_ctx **ret_select_ctx)
+ {
+ 	uint32_t i;
+ 	css_error css_ret;
+@@ -633,6 +634,12 @@
+ 			origin = CSS_ORIGIN_USER;
+ 		}
+ 
++		if (origin == CSS_ORIGIN_AUTHOR) {
++			dom_node *owner = dom_shadow_containing_root(hsheet->node);
++			bool match = owner == scope;
++			dom_node_unref(owner);
++			if (!match) continue;
++		}
+ 		if (hsheet->node && !html_node_is_connected(c, hsheet->node))
+ 			continue;
+ 		if (hsheet->sheet != NULL && content_get_status(hsheet->sheet) == CONTENT_STATUS_DONE) {
+@@ -664,6 +671,33 @@
+ }
+ 
+ 
++void html_css_clear_shadow_context(html_content *c)
++{
++	if (c->shadow_select_ctx) css_select_ctx_destroy(c->shadow_select_ctx);
++	dom_node_unref(c->shadow_select_root);
++	c->shadow_select_root = NULL;
++	c->shadow_select_ctx = NULL;
++}
++
++nserror html_css_new_selection_context(html_content *c, css_select_ctx **out)
++{
++	html_css_clear_shadow_context(c);
++	return scoped_selection(c, NULL, out);
++}
++
++css_select_ctx *html_css_for_node(html_content *c, dom_node *node)
++{
++	dom_node *scope = dom_shadow_containing_root(node);
++	if (!scope) return c->select_ctx;
++	if (scope != c->shadow_select_root) {
++		html_css_clear_shadow_context(c);
++		if (scoped_selection(c, scope, &c->shadow_select_ctx) == NSERROR_OK)
++			c->shadow_select_root = dom_node_ref(scope);
++	}
++	dom_node_unref(scope);
++	return c->shadow_select_ctx;
++}
++
+ /* exported function documented in html/css.h */
+ nserror html_css_init(void)
+ {
+--- a/content/handlers/html/css.h
++++ b/content/handlers/html/css.h
+@@ -43,6 +43,8 @@
+  * \param select_ctx A pointer to receive the new context.
+  * \return NSERROR_OK on success and \a select_ctx updated else error code
+  */
++void html_css_clear_shadow_context(struct html_content *c);
++css_select_ctx *html_css_for_node(struct html_content *c, dom_node *node);
+ nserror html_css_new_selection_context(struct html_content *c, css_select_ctx **select_ctx);
+ 
+ /**
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -120,6 +120,7 @@
+ 	exc = dom_event_create(&evt);
+ 	if (exc != DOM_NO_ERR) return false;
+ 	exc = dom_event_init(evt, type, bubbles, cancelable);
++	if (dom_string_isequal(type, corestring_dom_click)) dom_event_set_composed(evt, true);
+ 	if (exc != DOM_NO_ERR) {
+ 		dom_event_unref(evt);
+ 		return false;
+@@ -204,6 +205,7 @@
+ 	NSLOG(netsurf, INFO, "Dispatching '%*s' against %p",
+ 			(int)dom_string_length(type), dom_string_data(type), target);
+ 
++	dom_event_set_composed((dom_event *)evt, true);
+ 	result = fire_dom_event((dom_event *) evt, target);
+ 	dom_event_unref(evt);
+ 	return result;
+@@ -476,7 +478,8 @@
+ 	c->background_colour = NS_TRANSPARENT;
+ 	c->stylesheet_count = 0;
+ 	c->stylesheets = NULL;
+-	c->select_ctx = NULL;
++	c->select_ctx = c->shadow_select_ctx = NULL;
++	c->shadow_select_root = NULL;
+ 	c->media.type = CSS_MEDIA_SCREEN;
+ 	c->universal = NULL;
+ 	c->num_objects = 0;
+@@ -1088,14 +1091,18 @@
+ /* LibDOM gives the Document no owner; test containment starting at its root. */
+ bool html_node_is_connected(html_content *html, dom_node *node)
+ {
+-	dom_element *root;
+-	bool connected = false;
+ 	if (!node) return false;
+-	if (node == (dom_node *)html->document) return true;
+-	if (dom_document_get_document_element(html->document, &root) == DOM_NO_ERR && root) {
+-		dom_node_contains(root, node, &connected);
+-		dom_node_unref(root);
++	dom_node *cursor = dom_node_ref(node);
++	bool connected = false;
++	while (cursor) {
++		dom_node *parent = NULL;
++		if (cursor == (dom_node *)html->document) { connected = true; break; }
++		dom_node_get_parent_node(cursor, &parent);
++		if (!parent) dom_shadow_get_host(cursor, &parent);
++		dom_node_unref(cursor);
++		cursor = parent;
+ 	}
++	dom_node_unref(cursor);
+ 	return connected;
+ }
+ 
+@@ -1382,6 +1389,7 @@
+ 	}
+ 
+ 	/* Destroy selection context */
++	html_css_clear_shadow_context(html);
+ 	if (html->select_ctx != NULL) {
+ 		css_select_ctx_destroy(html->select_ctx);
+ 		html->select_ctx = NULL;
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -172,7 +172,8 @@
+ 	/** Stylesheets. Each may be NULL. */
+ 	struct html_stylesheet *stylesheets;
+ 	/**< Style selection context */
+-	css_select_ctx *select_ctx;
++	css_select_ctx *select_ctx, *shadow_select_ctx;
++	dom_node *shadow_select_root;
+ 	/**< Style selection media specification */
+ 	css_media media;
+ 	/** CSS length conversion context for document. */
+--- a/content/handlers/javascript/WebIDL/dom.idl
++++ b/content/handlers/javascript/WebIDL/dom.idl
+@@ -267,6 +267,27 @@
+ 
+ [Constructor,
+  Exposed=Window]
++dictionary ShadowRootInit { required DOMString mode; };
++dictionary AssignedNodesOptions { boolean flatten = false; };
++interface ShadowRoot : DocumentFragment {
++  readonly attribute Element host;
++  readonly attribute DOMString mode;
++  attribute DOMString innerHTML;
++};
++interface HTMLSlotElement : HTMLElement {
++  attribute DOMString name;
++  sequence<Node> assignedNodes(optional AssignedNodesOptions options);
++  sequence<Element> assignedElements(optional AssignedNodesOptions options);
++};
++partial interface Element {
++  ShadowRoot attachShadow(ShadowRootInit init);
++  readonly attribute ShadowRoot? shadowRoot;
++  attribute DOMString slot;
++  readonly attribute HTMLSlotElement? assignedSlot;
++};
++partial interface Text {
++  readonly attribute HTMLSlotElement? assignedSlot;
++};
+ interface DocumentFragment : Node {
+ };
+ 
+--- a/content/handlers/javascript/duktape/Element.bnd
++++ b/content/handlers/javascript/duktape/Element.bnd
+@@ -13,6 +13,132 @@
+ #include <utils/corestrings.h>
+ #include "content/handlers/html/markup.h"
+ #include <dom/bindings/hubbub/parser.h>
++
++duk_ret_t dukky_set_inner_html(duk_context *ctx, dom_node *destination, const char *s, duk_size_t size)
++{
++	dom_hubbub_parser_params parse_params;
++	dom_hubbub_error error;
++	dom_hubbub_parser *parser = NULL;
++	struct dom_document *doc = NULL;
++	struct dom_document_fragment *fragment = NULL, *template_content = NULL;
++
++	dom_exception exc;
++	struct dom_node *child = NULL, *html = NULL, *body = NULL;
++	struct dom_nodelist *bodies = NULL;
++
++	exc = dom_node_get_owner_document(destination, &doc);
++	if (exc != DOM_NO_ERR) goto out;
++
++	parse_params.enc = "UTF-8";
++	parse_params.fix_enc = true;
++	parse_params.enable_script = false;
++	parse_params.msg = NULL;
++	parse_params.script = NULL;
++	parse_params.ctx = NULL;
++	parse_params.daf = NULL;
++
++	error = dom_hubbub_fragment_parser_create(&parse_params,
++						  doc,
++						  &parser,
++						  &fragment);
++	if (error != DOM_HUBBUB_OK) {
++		NSLOG(netsurf, ERROR, "Unable to create fragment parser!");
++		goto out;
++	}
++
++	/* Hubbub creates a full document around its fragment. Begin in the body
++	 * so initial style, link or script nodes are not lost in the synthetic head. */
++	error = dom_hubbub_parser_parse_chunk(parser, (const uint8_t *)"<body>", 6);
++	if (error != DOM_HUBBUB_OK) goto out;
++	error = dom_hubbub_parser_parse_chunk(parser, (const uint8_t*)s, size);
++	if (error != DOM_HUBBUB_OK) {
++		NSLOG(netsurf, ERROR, "Unable to parse HTML chunk");
++		goto out;
++	}
++	error = dom_hubbub_parser_completed(parser);
++	if (error != DOM_HUBBUB_OK) {
++		NSLOG(netsurf, ERROR, "Unable to complete parser");
++		goto out;
++	}
++
++	/* Parse is finished, transfer contents of fragment into node */
++
++	exc = dom_html_template_get_content(destination, &template_content);
++	if (exc != DOM_NO_ERR) goto out;
++	if (template_content != NULL) destination = (dom_node *)template_content;
++
++	/* 1. empty this node */
++	exc = dom_node_get_first_child(destination, &child);
++	if (exc != DOM_NO_ERR) goto out;
++	while (child != NULL) {
++		struct dom_node *cref;
++		exc = dom_node_remove_child(destination, child, &cref);
++		if (exc != DOM_NO_ERR) goto out;
++		dom_node_unref(child);
++		child = NULL;
++		dom_node_unref(cref);
++		exc = dom_node_get_first_child(destination, &child);
++		if (exc != DOM_NO_ERR) goto out;
++	}
++
++	/* 2. the first child in the fragment will be an HTML element
++	 * because that's how hubbub works, walk through that to the body
++	 * element hubbub will have created, we want to migrate that element's
++	 * children into ourself.
++	 */
++	exc = dom_node_get_first_child(fragment, &html);
++	if (exc != DOM_NO_ERR) goto out;
++
++	/* We can then ask that HTML element to give us its body */
++	exc = dom_element_get_elements_by_tag_name(html, corestring_dom_BODY, &bodies);
++	if (exc != DOM_NO_ERR) goto out;
++
++	/* And now we can get the body which will be the zeroth body */
++	exc = dom_nodelist_item(bodies, 0, &body);
++	if (exc != DOM_NO_ERR || !body) goto out;
++
++	/* 3. Migrate the children */
++	exc = dom_node_get_first_child(body, &child);
++	if (exc != DOM_NO_ERR) goto out;
++	while (child != NULL) {
++		struct dom_node *cref;
++		exc = dom_node_remove_child(body, child, &cref);
++		if (exc != DOM_NO_ERR) goto out;
++		dom_node_unref(cref);
++		exc = dom_node_append_child(destination, child, &cref);
++		if (exc != DOM_NO_ERR) goto out;
++		dom_node_unref(cref);
++		dom_node_unref(child);
++		child = NULL;
++		exc = dom_node_get_first_child(body, &child);
++		if (exc != DOM_NO_ERR) goto out;
++	}
++out:
++	dom_node_unref(template_content);
++	if (parser != NULL) {
++		dom_hubbub_parser_destroy(parser);
++	}
++	if (doc != NULL) {
++		dom_node_unref(doc);
++	}
++	if (fragment != NULL) {
++		dom_node_unref(fragment);
++	}
++	if (child != NULL) {
++		dom_node_unref(child);
++	}
++	if (html != NULL) {
++		dom_node_unref(html);
++	}
++	if (bodies != NULL) {
++		dom_nodelist_unref(bodies);
++	}
++	if (body != NULL) {
++		dom_node_unref(body);
++	}
++	return 0;
++}
++
+ %};
+ };
+ 
+@@ -460,127 +586,49 @@
+ 	return 1;
+ %}
+ 
++method Element::attachShadow()
++%{
++	duk_require_object_coercible(ctx, 0);
++	duk_get_prop_string(ctx, 0, "mode");
++	const char *mode = duk_require_string(ctx, -1);
++	if (strcmp(mode, "open") && strcmp(mode, "closed"))
++		return duk_error(ctx, DUK_ERR_TYPE_ERROR, "Expected open or closed shadow root");
++	dom_node *root = NULL;
++	if (dom_shadow_attach(priv->parent.node, !strcmp(mode, "closed"), &root)) {
++		duk_push_error_object(ctx, DUK_ERR_ERROR, "Element cannot attach a shadow root");
++		duk_push_string(ctx, "NotSupportedError");
++		duk_put_prop_string(ctx, -2, "name");
++		return duk_throw(ctx);
++	}
++	dukky_push_node(ctx, root);
++	dom_node_unref(root);
++	return 1;
++%}
++getter Element::shadowRoot()
++%{
++	dom_node *root = NULL;
++	dom_shadow_get_root(priv->parent.node, false, &root);
++	dukky_push_node(ctx, root);
++	dom_node_unref(root);
++	return 1;
++%}
++getter Element::slot()
++%{
++	return dukky_shadow_attribute(ctx, priv->parent.node, "slot", false);
++%}
++setter Element::slot()
++%{
++	return dukky_shadow_attribute(ctx, priv->parent.node, "slot", true);
++%}
++getter Element::assignedSlot()
++%{
++	return dukky_assigned_slot(ctx, priv->parent.node);
++%}
+ setter Element::innerHTML()
+ %{
+ 	duk_size_t size;
+ 	const char *s = dukky_utf8_argument(ctx, 0, &size);
+-	dom_hubbub_parser_params parse_params;
+-	dom_hubbub_error error;
+-	dom_hubbub_parser *parser = NULL;
+-	struct dom_document *doc = NULL;
+-	struct dom_document_fragment *fragment = NULL, *template_content = NULL;
+-	struct dom_node *destination = priv->parent.node;
+-	dom_exception exc;
+-	struct dom_node *child = NULL, *html = NULL, *body = NULL;
+-	struct dom_nodelist *bodies = NULL;
+-
+-	exc = dom_node_get_owner_document(priv->parent.node, &doc);
+-	if (exc != DOM_NO_ERR) goto out;
+-
+-	parse_params.enc = "UTF-8";
+-	parse_params.fix_enc = true;
+-	parse_params.enable_script = false;
+-	parse_params.msg = NULL;
+-	parse_params.script = NULL;
+-	parse_params.ctx = NULL;
+-	parse_params.daf = NULL;
+-
+-	error = dom_hubbub_fragment_parser_create(&parse_params,
+-						  doc,
+-						  &parser,
+-						  &fragment);
+-	if (error != DOM_HUBBUB_OK) {
+-		NSLOG(netsurf, ERROR, "Unable to create fragment parser!");
+-		goto out;
+-	}
+-
+-	error = dom_hubbub_parser_parse_chunk(parser, (const uint8_t*)s, size);
+-	if (error != DOM_HUBBUB_OK) {
+-		NSLOG(netsurf, ERROR, "Unable to parse HTML chunk");
+-		goto out;
+-	}
+-	error = dom_hubbub_parser_completed(parser);
+-	if (error != DOM_HUBBUB_OK) {
+-		NSLOG(netsurf, ERROR, "Unable to complete parser");
+-		goto out;
+-	}
+-
+-	/* Parse is finished, transfer contents of fragment into node */
+-
+-	exc = dom_html_template_get_content(destination, &template_content);
+-	if (exc != DOM_NO_ERR) goto out;
+-	if (template_content != NULL) destination = (dom_node *)template_content;
+-
+-	/* 1. empty this node */
+-	exc = dom_node_get_first_child(destination, &child);
+-	if (exc != DOM_NO_ERR) goto out;
+-	while (child != NULL) {
+-		struct dom_node *cref;
+-		exc = dom_node_remove_child(destination, child, &cref);
+-		if (exc != DOM_NO_ERR) goto out;
+-		dom_node_unref(child);
+-		child = NULL;
+-		dom_node_unref(cref);
+-		exc = dom_node_get_first_child(destination, &child);
+-		if (exc != DOM_NO_ERR) goto out;
+-	}
+-
+-	/* 2. the first child in the fragment will be an HTML element
+-	 * because that's how hubbub works, walk through that to the body
+-	 * element hubbub will have created, we want to migrate that element's
+-	 * children into ourself.
+-	 */
+-	exc = dom_node_get_first_child(fragment, &html);
+-	if (exc != DOM_NO_ERR) goto out;
+-
+-	/* We can then ask that HTML element to give us its body */
+-	exc = dom_element_get_elements_by_tag_name(html, corestring_dom_BODY, &bodies);
+-	if (exc != DOM_NO_ERR) goto out;
+-
+-	/* And now we can get the body which will be the zeroth body */
+-	exc = dom_nodelist_item(bodies, 0, &body);
+-	if (exc != DOM_NO_ERR || !body) goto out;
+-
+-	/* 3. Migrate the children */
+-	exc = dom_node_get_first_child(body, &child);
+-	if (exc != DOM_NO_ERR) goto out;
+-	while (child != NULL) {
+-		struct dom_node *cref;
+-		exc = dom_node_remove_child(body, child, &cref);
+-		if (exc != DOM_NO_ERR) goto out;
+-		dom_node_unref(cref);
+-		exc = dom_node_append_child(destination, child, &cref);
+-		if (exc != DOM_NO_ERR) goto out;
+-		dom_node_unref(cref);
+-		dom_node_unref(child);
+-		child = NULL;
+-		exc = dom_node_get_first_child(body, &child);
+-		if (exc != DOM_NO_ERR) goto out;
+-	}
+-out:
+-	dom_node_unref(template_content);
+-	if (parser != NULL) {
+-		dom_hubbub_parser_destroy(parser);
+-	}
+-	if (doc != NULL) {
+-		dom_node_unref(doc);
+-	}
+-	if (fragment != NULL) {
+-		dom_node_unref(fragment);
+-	}
+-	if (child != NULL) {
+-		dom_node_unref(child);
+-	}
+-	if (html != NULL) {
+-		dom_node_unref(html);
+-	}
+-	if (bodies != NULL) {
+-		dom_nodelist_unref(bodies);
+-	}
+-	if (body != NULL) {
+-		dom_node_unref(body);
+-	}
+-	return 0;
++	return dukky_set_inner_html(ctx, priv->parent.node, s, size);
+ %}
+ 
+ getter Element::attributes()
+--- a/content/handlers/javascript/duktape/Node.bnd
++++ b/content/handlers/javascript/duktape/Node.bnd
+@@ -275,6 +275,12 @@
+ 	deep = duk_to_boolean(ctx, 0);
+ 
+ 	exc = dom_node_clone_node(priv->node, deep, &clone);
++	if (exc == DOM_NOT_SUPPORTED_ERR) {
++		duk_push_error_object(ctx, DUK_ERR_ERROR, "This node cannot be cloned");
++		duk_push_string(ctx, "NotSupportedError");
++		duk_put_prop_string(ctx, -2, "name");
++		return duk_throw(ctx);
++	}
+ 	if (exc != DOM_NO_ERR) return 0;
+ 	duk_set_top(ctx, 0);
+ 	dukky_push_node(ctx, clone);
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -470,6 +470,10 @@
+ 		}
+ 		dom_string_unref(namespace);
+ 
++		if (dom_shadow_is_slot(node)) {
++			duk_push_string(ctx, PROTO_NAME(HTMLSLOTELEMENT));
++			break;
++		}
+ 		err = dom_html_element_get_tag_type(node, &type);
+ 		if (err != DOM_NO_ERR) {
+ 			type = DOM_HTML_ELEMENT_TYPE__UNKNOWN;
+@@ -490,9 +494,13 @@
+ 	case DOM_DOCUMENT_NODE:
+ 		duk_push_string(ctx, PROTO_NAME(DOCUMENT));
+ 		break;
+-	case DOM_DOCUMENT_FRAGMENT_NODE:
+-		duk_push_string(ctx, PROTO_NAME(DOCUMENTFRAGMENT));
++	case DOM_DOCUMENT_FRAGMENT_NODE: {
++		dom_node *host = NULL;
++		dom_shadow_get_host(node, &host);
++		duk_push_string(ctx, host ? PROTO_NAME(SHADOWROOT) : PROTO_NAME(DOCUMENTFRAGMENT));
++		dom_node_unref(host);
+ 		break;
++	}
+ 	case DOM_ATTRIBUTE_NODE:
+ 	case DOM_PROCESSING_INSTRUCTION_NODE:
+ 	case DOM_DOCUMENT_TYPE_NODE:
+@@ -2008,3 +2016,82 @@
+ 	dukky_leave_thread(thread);
+ 	return true;
+ }
++
++duk_ret_t dukky_shadow_attribute(duk_context *ctx, dom_node *node, const char *key, bool write)
++{
++	duk_size_t bytes = 0;
++	const char *text = write ? dukky_utf8_argument(ctx, 0, &bytes) : NULL;
++	dom_string *name, *value = NULL;
++	dom_exception err = dom_string_create_interned((const uint8_t *)key, strlen(key), &name);
++	if (err != DOM_NO_ERR) return DUK_RET_ERROR;
++	if (write) {
++		err = dom_string_create((const uint8_t *)text, bytes, &value);
++		if (err == DOM_NO_ERR) err = dom_element_set_attribute(node, name, value);
++	} else {
++		err = dom_element_get_attribute(node, name, &value);
++		if (err == DOM_NO_ERR) {
++			if (value) dukky_push_dom_string(ctx, value); else duk_push_string(ctx, "");
++		}
++	}
++	dom_string_unref(value);
++	dom_string_unref(name);
++	return err != DOM_NO_ERR ? DUK_RET_ERROR : (write ? 0 : 1);
++}
++
++duk_ret_t dukky_assigned_slot(duk_context *ctx, dom_node *node)
++{
++	dom_node *slot = NULL;
++	if (dom_shadow_assigned_slot(node, false, &slot) != DOM_NO_ERR) return DUK_RET_ERROR;
++	dukky_push_node(ctx, slot);
++	dom_node_unref(slot);
++	return 1;
++}
++
++static dom_exception append_assigned(duk_context *ctx, dom_node *slot, bool flatten,
++		bool elements, unsigned depth, duk_uarridx_t *count)
++{
++	if (depth > 128) return DOM_INVALID_STATE_ERR;
++	dom_node *n = NULL;
++	dom_exception err = dom_shadow_next_assigned(slot, NULL, &n);
++	bool fallback = flatten && !n && err == DOM_NO_ERR;
++	if (fallback) err = dom_node_get_first_child(slot, &n);
++	while (n && err == DOM_NO_ERR) {
++		dom_node *next = NULL;
++		dom_node_type type;
++		err = dom_node_get_node_type(n, &type);
++		if (err == DOM_NO_ERR && (type == DOM_ELEMENT_NODE || (!elements && type == DOM_TEXT_NODE))) {
++			dom_node *scope = flatten && dom_shadow_is_slot(n) ? dom_shadow_containing_root(n) : NULL;
++			if (scope) {
++				err = append_assigned(ctx, n, true, elements, depth + 1, count);
++				dom_node_unref(scope);
++			} else {
++				dukky_push_node(ctx, n);
++				duk_put_prop_index(ctx, -2, (*count)++);
++			}
++		}
++		if (err == DOM_NO_ERR)
++			err = fallback ? dom_node_get_next_sibling(n, &next) : dom_shadow_next_assigned(slot, n, &next);
++		dom_node_unref(n);
++		n = next;
++	}
++	dom_node_unref(n);
++	return err;
++}
++
++duk_ret_t dukky_assigned_nodes(duk_context *ctx, dom_node *slot, bool elements)
++{
++	bool flatten = false;
++	if (duk_is_object(ctx, 0)) {
++		duk_get_prop_string(ctx, 0, "flatten");
++		flatten = duk_to_boolean(ctx, -1);
++		duk_pop(ctx);
++	}
++	duk_push_array(ctx);
++	duk_uarridx_t count = 0;
++	dom_node *scope = dom_shadow_containing_root(slot);
++	if (scope) {
++		dom_node_unref(scope);
++		if (append_assigned(ctx, slot, flatten, elements, 0, &count) != DOM_NO_ERR) return DUK_RET_ERROR;
++	}
++	return 1;
++}
+--- a/content/handlers/javascript/duktape/dukky.h
++++ b/content/handlers/javascript/duktape/dukky.h
+@@ -30,6 +30,10 @@
+ const char *dukky_utf8_argument(duk_context *ctx, duk_idx_t index, duk_size_t *length);
+ duk_bool_t dukky_push_node_stacked(duk_context *ctx);
+ duk_bool_t dukky_push_node(duk_context *ctx, struct dom_node *node);
++duk_ret_t dukky_set_inner_html(duk_context *ctx, struct dom_node *destination, const char *s, duk_size_t size);
++duk_ret_t dukky_shadow_attribute(duk_context *ctx, struct dom_node *node, const char *key, bool write);
++duk_ret_t dukky_assigned_slot(duk_context *ctx, struct dom_node *node);
++duk_ret_t dukky_assigned_nodes(duk_context *ctx, struct dom_node *slot, bool elements);
+ void dukky_inject_not_ctr(duk_context *ctx, int idx, const char *name);
+ void dukky_register_event_listener_for(duk_context *ctx,
+ 				       struct dom_element *ele,
+--- a/content/handlers/javascript/duktape/netsurf.bnd
++++ b/content/handlers/javascript/duktape/netsurf.bnd
+@@ -152,6 +152,65 @@
+ 
+ init HTMLUnknownElement(struct dom_html_element *html_unknown_element::html_element);
+ init HTMLDirectoryElement(struct dom_html_element *html_directory_element::html_element);
++init ShadowRoot(struct dom_document *shadow_root::document);
++init HTMLSlotElement(struct dom_html_element *html_slot_element::html_element);
++
++prologue ShadowRoot() %{
++#include "content/handlers/html/markup.h"
++%}
++getter ShadowRoot::host()
++%{
++	dom_node *host = NULL;
++	dom_shadow_get_host(((node_private_t *)priv)->node, &host);
++	dukky_push_node(ctx, host);
++	dom_node_unref(host);
++	return 1;
++%}
++getter ShadowRoot::mode()
++%{
++	dom_node *host = NULL, *open = NULL;
++	dom_shadow_get_host(((node_private_t *)priv)->node, &host);
++	dom_shadow_get_root(host, false, &open);
++	duk_push_string(ctx, open ? "open" : "closed");
++	dom_node_unref(open);
++	dom_node_unref(host);
++	return 1;
++%}
++getter ShadowRoot::innerHTML()
++%{
++	dom_string *text = NULL;
++	if (html_serialize_markup(((node_private_t *)priv)->node, false, 1024 * 1024, &text))
++		return DUK_RET_RANGE_ERROR;
++	dukky_push_dom_string(ctx, text);
++	dom_string_unref(text);
++	return 1;
++%}
++setter ShadowRoot::innerHTML()
++%{
++	duk_size_t size;
++	const char *s = dukky_utf8_argument(ctx, 0, &size);
++	return dukky_set_inner_html(ctx, ((node_private_t *)priv)->node, s, size);
++%}
++getter HTMLSlotElement::name()
++%{
++	return dukky_shadow_attribute(ctx, ((node_private_t *)priv)->node, "name", false);
++%}
++setter HTMLSlotElement::name()
++%{
++	return dukky_shadow_attribute(ctx, ((node_private_t *)priv)->node, "name", true);
++%}
++method HTMLSlotElement::assignedNodes()
++%{
++	return dukky_assigned_nodes(ctx, ((node_private_t *)priv)->node, false);
++%}
++method HTMLSlotElement::assignedElements()
++%{
++	return dukky_assigned_nodes(ctx, ((node_private_t *)priv)->node, true);
++%}
++getter Text::assignedSlot()
++%{
++	return dukky_assigned_slot(ctx, ((node_private_t *)priv)->node);
++%}
+ init HTMLTemplateElement(struct dom_html_element *html_template_element::html_element);
+ 
+ getter HTMLTemplateElement::content()

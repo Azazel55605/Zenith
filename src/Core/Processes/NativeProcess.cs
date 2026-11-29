@@ -42,6 +42,28 @@ internal sealed unsafe class NativeProcess
     private ulong* _root;
     private byte[]? _processSnapshot;
     private byte[]? _graphicsTransfer;
+    private readonly ProcessRenderers _children = new();
+    private ProcessRenderer? _renderer;
+    private string _ownName = "", _ownDigest = "";
+    private bool _rendererAbi;
+    private sealed record RendererLaunch(ProcessRenderer Channel, string Digest);
+    private const ulong HeapAddress = 0x40000000, HeapLimit = 256 * 1024 * 1024;
+    private int _heapPages, _heapRange = -1;
+    private long GrowHeap(ref Context context, ulong bytes)
+    {
+        if (!_rendererAbi || !_largeNative) return -13;
+        if (bytes > HeapLimit) return -12;
+        int pages = (int)((bytes + 4095) / 4096);
+        if (bytes == 0 || context.Regions[context.Count - 2].End >= HeapAddress + bytes) return (long)HeapAddress;
+        if (pages > _heapPages && Cosmos.Kernel.System.Diagnostics.MemoryInfo.FreePages < (ulong)(pages - _heapPages) + 8192) return -12;
+        for (; _heapPages < pages; _heapPages++)
+            Map(HeapAddress + (ulong)_heapPages * 4096, Page(), true, false);
+        var range = new ProcessMemoryRange(HeapAddress, HeapAddress + (ulong)_heapPages * 4096, true);
+        if (_heapRange < 0) { _heapRange = _ranges.Count; _ranges.Add(range); }
+        else _ranges[_heapRange] = range;
+        context.Regions[context.Count - 2] = new Region { Start = range.Start, End = range.End };
+        return (long)HeapAddress;
+    }
     // X5's 256 MiB image window crosses the legacy framebuffer base.
     private ulong FramebufferAddress => _largeNative ? 0x20000000UL : 0x10000000UL;
     private bool _largeNative;
@@ -92,6 +114,20 @@ internal sealed unsafe class NativeProcess
         Monitor.Enter(s_serviceGate);
         try { files?.Dispose(); Monitor.Exit(s_serviceGate); }
         catch { Monitor.Exit(s_serviceGate); throw; }
+    }
+    // The dispatcher enters the native file-service gate for syscall 500.
+    // Only op12 pauses that ownership, once the caller's configuration is read.
+    internal static IProcessConnection ConnectParallelWeb(string host, int port, bool secure, Action cancel)
+    {
+        var files = Network.NetworkService.WebClientFiles.Read(host, secure);
+        Monitor.Exit(s_serviceGate);
+        try
+        {
+            var connection = Network.NetworkService.OpenClient(host, port, secure, cancel, webTrust: true, files: files);
+            Monitor.Enter(s_serviceGate);
+            return connection;
+        }
+        catch { Monitor.Enter(s_serviceGate); throw; }
     }
     public static bool IsRunning => Processes.BlockingCount != 0;
     private NativeProcess()
@@ -166,6 +202,7 @@ internal sealed unsafe class NativeProcess
     }
     private void Dispose()
     {
+        _children.Stop();
         foreach (nint raw in _allocations) { NativeMemory.Free((void*)raw); }
         _allocations.Clear();
     }
@@ -190,10 +227,74 @@ internal sealed unsafe class NativeProcess
     private readonly ProcessInteractive _interactive = new();
     private static long MonotonicMilliseconds => System.Diagnostics.Stopwatch.GetTimestamp() / (System.Diagnostics.Stopwatch.Frequency / 1000);
     private static void Pace(int milliseconds) { if (milliseconds > 0) { Thread.Sleep(milliseconds); } }
+    private long RendererService(ref Context c, ProcessGraphics graphics)
+    {
+        if (!_rendererAbi) return -13;
+        if (c.Call == 679)
+            return c.Arg1 == 0 && c.Arg2 == 0 ? GrowHeap(ref c, c.Arg0) : -22;
+        bool parent = _renderer is null;
+        if (c.Call == 673)
+        {
+            if (c.Arg0 != 0 || c.Arg1 != 0 || c.Arg2 != 0) return -22;
+            if (!parent || !_interactive.Enabled || graphics.RendererLifetime() is not { } ownerLive) return -13;
+            var child = _children.Start(ownerLive);
+            if (child is null) return -11;
+            var identity = CredentialContext.Current;
+            string name = _ownName;
+            var launch = new RendererLaunch(child, _ownDigest);
+            try
+            {
+                new Thread(() =>
+                {
+                    var caller = CredentialContext.Enter(identity);
+                    int exit = 1;
+                    try
+                    {
+                        exit = Run(name, new[] { name, "--renderer" }, () => !child.Live, launch, requestStop: child.Cancel).Status;
+                    }
+                    catch (Exception e) { Zenith.Core.Log.Write("renderer", name + " failed: " + e.Message); }
+                    caller.Dispose();
+                    child.Exited(exit);
+                }).Start();
+            }
+            catch { child.Close(); child.Exited(1); throw; }
+            return child.Handle;
+        }
+        var channel = parent ? _children.Find(c.Arg0) : c.Arg0 == 0 ? _renderer : null;
+        if (channel is null) return -9;
+        if (c.Call is 676 or 677)
+        {
+            if (!parent) return -13;
+            if (c.Arg1 != 0 || c.Arg2 != 0) return -22;
+            if (c.Call == 677) return channel.Status;
+            channel.Close(); return 0;
+        }
+        if (c.Call == 678)
+        {
+            if (!parent) return -13;
+            if (c.Arg1 == 0 && c.Arg2 == 0) return channel.Grant(null);
+            if (c.Arg2 is 0 or > 1024) return -22;
+            if (!Valid(c.Arg1, (int)c.Arg2, false)) return -14;
+            string path = new UTF8Encoding(false, true).GetString(ReadUser(c.Arg1, (int)c.Arg2));
+            if (!path.StartsWith('/') || path.Contains('\0') || path.Split('/').Skip(1).Any(part => part is "" or "." or "..")) return -22;
+            return channel.Grant(NativeRendererFiles.Capture(path));
+        }
+        bool send = c.Call == 674;
+        if (c.Arg2 is 0 or > ProcessRenderer.MaximumMessage) return -22;
+        ulong address = c.Arg1;
+        if (!Valid(address, (int)c.Arg2, !send)) return -14;
+        int result = channel.Message(!parent, send, (int)c.Arg2, (buffer, length) => Transfer(address, buffer.AsSpan(0, length), !send));
+        if (!parent && !send && result == -11) Thread.Sleep(2);
+        return result;
+    }
     private long Service(ref Context c, ProcessFiles files, ProcessNetwork network, ProcessGraphics graphics, ref int readBytes, ref int directoryBytes)
     {
         try
         {
+            if (c.Call is >= 673 and <= 679) return RendererService(ref c, graphics);
+            // A child can only see its own read-only files, bounded web sockets
+            // and IPC endpoint. Keep the default closed as new services arrive.
+            if (_renderer is not null && c.Call is not (0 or 2 or 3 or 4 or 79 or 406 or 408 or 500 or 501 or 502 or 503 or 628)) return -13;
             if (c.Call == 661)
             {
                 if (c.Arg1 != Audio.AudioService.SnapshotBytes || c.Arg2 != 0) { return -22; }
@@ -314,7 +415,11 @@ internal sealed unsafe class NativeProcess
                 return graphics.RequestFade((int)c.Arg0, ReadUser(c.Arg1, 24));
             }
             if (c.Call == 628)
-            { return c.Arg0 != 0 || c.Arg1 != 0 || c.Arg2 != 0 ? -22 : MonotonicMilliseconds; }
+            {
+                if (c.Arg1 != 0 || c.Arg2 != 0) return -22;
+                if (c.Arg0 == 0) return MonotonicMilliseconds;
+                return c.Arg0 == 1 && _rendererAbi ? new DateTimeOffset(Zenith.Core.Time.SystemClock.UtcNow).ToUnixTimeMilliseconds() : -22;
+            }
             if (c.Call == 627)
             { return c.Arg0 > int.MaxValue || c.Arg1 > 15 || (c.Arg1 & 1) == 0 || c.Arg2 != 0 ? -22 : graphics.EnablePointerMotion((int)c.Arg0, (int)c.Arg1); }
             if (c.Call == 671)
@@ -1019,6 +1124,7 @@ internal sealed unsafe class NativeProcess
                 if (c.Arg1 != ProcessNetworkRequest.Bytes || c.Arg2 != 0) { return -22; }
                 if (!Valid(c.Arg0, ProcessNetworkRequest.Bytes, false)) { return -14; }
                 if (!ProcessNetworkRequest.TryRead(ReadUser(c.Arg0, ProcessNetworkRequest.Bytes), out var r)) { return -22; }
+                if (_renderer is not null && r.Operation is not (ProcessNetworkOperation.Error or ProcessNetworkOperation.ConnectWeb or ProcessNetworkOperation.ConnectWebParallel)) return -13;
                 if ((r.InputLength > 0 && !Valid(r.Input, r.InputLength, false))
                     || (r.TargetLength > 0 && !Valid(r.Target, r.TargetLength, false))
                     || (r.Capacity > 0 && !Valid(r.Output, r.Capacity, true))) { return -14; }
@@ -1035,7 +1141,9 @@ internal sealed unsafe class NativeProcess
                     case ProcessNetworkOperation.Echo: return network.Echo(input);
                     case ProcessNetworkOperation.Connect: return network.Connect(input, (int)r.Value, r.Flags != 0);
                     case ProcessNetworkOperation.ConnectBulk: return network.Connect(input, (int)r.Value, false, bulk: true);
-                    case ProcessNetworkOperation.ConnectWeb: return network.ConnectWeb(input, (int)r.Value, r.Flags != 0, _interactive.Enabled && graphics.Live);
+                    case ProcessNetworkOperation.ConnectWeb:
+                    case ProcessNetworkOperation.ConnectWebParallel:
+                        return network.ConnectWeb(input, (int)r.Value, r.Flags != 0, _renderer?.Live ?? (_interactive.Enabled && graphics.Live), parallel: r.Operation == ProcessNetworkOperation.ConnectWebParallel);
                     case ProcessNetworkOperation.Download: return network.Download(files.Resolve(input), (r.Flags & 1) != 0, (int)r.Value, (r.Flags & 2) != 0);
                     case ProcessNetworkOperation.Entropy:
                     case ProcessNetworkOperation.ReadCredential:
@@ -1211,7 +1319,7 @@ internal sealed unsafe class NativeProcess
             var layout = ElfImage.Read(stream, size, large, metadata);
             _largeNative = large;
             Initialize();
-            var regions = new Region[layout.Segments.Count + 2];
+            var regions = new Region[layout.Segments.Count + 3]; // stack, anonymous heap, framebuffer
             int region = 0;
             foreach (var segment in layout.Segments)
             {
@@ -1262,7 +1370,8 @@ internal sealed unsafe class NativeProcess
         // Cosmos exception dispatch is not safe for overlapping managed unwinds.
         // Serialize expected setup/VFS errors, converting them before releasing the
         // gate. Never hold this gate across blocking standard-stream operations.
-        PackageFile owned = null!; ProcessArguments stack = null!; bool large = false;
+        PackageFile owned = null!; PackageManifest manifest = null!; ProcessArguments stack = null!; bool large = false;
+        var launch = lifetimeRoot as RendererLaunch;
         string path = "/usr/share/zenith/native/" + name + ".elf";
         string? setupError = null;
         Monitor.Enter(s_serviceGate);
@@ -1275,7 +1384,9 @@ internal sealed unsafe class NativeProcess
                 .FirstOrDefault(item => item.File.Path == path);
             owned = candidate.File ?? throw new IOException("native executable must be installed by a signed package");
             if (owned.Mode != 0x1ed) { throw new IOException("native executable requires signed executable permissions"); }
-            large = candidate.Manifest!.LargeNative;
+            manifest = candidate.Manifest!;
+            if (launch is not null && launch.Digest != owned.Digest) throw new IOException("renderer executable changed since coordinator launch");
+            large = manifest.LargeNative;
             stack = ProcessArguments.Create(arguments, environment);
         }
         catch (Exception error) { setupError = error.Message; }
@@ -1301,6 +1412,11 @@ internal sealed unsafe class NativeProcess
         {
             if (cancelled()) { Release(pid, ref released, 130); return (130, "", 0); }
             process = new NativeProcess();
+            process._ownName = name;
+            process._ownDigest = owned.Digest;
+            process._renderer = launch?.Channel;
+            process._rendererAbi = manifest.Dependencies.Any(d => d.Name == "zenith-native-renderer-abi" && PackageVersions.Matches("1.0", d.Version));
+            if (launch is not null && !process._rendererAbi) throw new IOException("renderer ABI missing");
             ElfImage image = null!;
             Region[] regions = null!;
             Monitor.Enter(s_serviceGate);
@@ -1315,17 +1431,25 @@ internal sealed unsafe class NativeProcess
                 return (failure, failure == 130 ? "" : setupError, 0);
             }
             int region = image.Segments.Count;
-            ulong stackBase = ProcessArguments.Top - ProcessArguments.StackBytes;
-            for (int offset = 0; offset < stack.Bytes.Length; offset += 4096)
+            ulong stackBase = ProcessArguments.Top - (ulong)image.StackBytes;
+            int argumentOffset = image.StackBytes - stack.Bytes.Length;
+            for (int offset = 0; offset < image.StackBytes; offset += 4096)
             {
-                byte* frame = process.Page(); stack.Bytes.AsSpan(offset, 4096).CopyTo(new Span<byte>(frame, 4096));
+                byte* frame = process.Page();
+                if (offset >= argumentOffset)
+                { stack.Bytes.AsSpan(offset - argumentOffset, 4096).CopyTo(new Span<byte>(frame, 4096)); }
                 process.Map(stackBase + (ulong)offset, frame, true, false);
             }
             regions[region] = new() { Start = stackBase, End = ProcessArguments.Top };
             process._ranges.Add(new(stackBase, ProcessArguments.Top, true));
-            files = new ProcessFiles(new NativeProcessFiles(), cwd, input, streams);
+            files = new ProcessFiles(launch is null ? new NativeProcessFiles() : new NativeRendererFiles(launch.Channel, manifest, name), cwd, input, streams);
             network = new ProcessNetwork(new NativeProcessNetworkSource(() => { if (cancelled()) { throw new OperationCanceledException(); } }), pid);
             graphics = NativeProcessGraphics.Create(identity.Uid, placement ?? new NativeWindowPlacement(name, null));
+            if (launch is not null)
+            {
+                process._interactive.Enable(launch.Channel.Live, MonotonicMilliseconds);
+                Processes.MarkClient(pid);
+            }
             // The current managed call stack is suspended while the CPU runs the
             // freestanding image. Keep its owner and allocations explicitly rooted.
             lock (s_rootsGate) { s_roots.Add(pid, new object[] { process, regions, arguments, image, stack, lifetimeRoot ?? arguments, files, network, graphics }); }
@@ -1338,7 +1462,7 @@ internal sealed unsafe class NativeProcess
                     Stack = stack.StackPointer,
                     Regions = list,
                     Count = (ulong)regions.Length,
-                    Ticks = 1000,
+                    Ticks = launch is null ? 1000UL : (ulong)ProcessInteractive.LiveQuantaPerWindow,
                     InterruptStack = 0,
                     Hhdm = process._hhdm,
                     Uid = Zenith.Core.Security.CredentialContext.Current.Uid,
@@ -1353,7 +1477,7 @@ internal sealed unsafe class NativeProcess
                 do
                 {
                     if (cancelled()) { status = 130; break; }
-                    if (!process._interactive.Advance(graphics!.Live, MonotonicMilliseconds, out bool renew)) { status = 130; break; }
+                    if (!process._interactive.Advance(launch?.Channel.Live ?? graphics!.Live, MonotonicMilliseconds, out bool renew)) { status = 130; break; }
                     if (renew)
                     // A live window app may use its CPU for the whole minute: it is on screen and closing
                     // it stops it. 1000 quanta (10 s a minute) killed apps that keep drawing, such as
@@ -1377,16 +1501,17 @@ internal sealed unsafe class NativeProcess
                     if (status == DeviceInterruptYield) { continue; }
                     if (status != 4096) { break; }
                     if (cancelled()) { status = 130; break; }
-                    if ((context.Call is >= 600 and <= 607 or >= 613 and <= 615 or 628 or 629 or >= 630 and <= 639 or 645 or 646 or 659 or >= 661 and <= 672) ? ++graphicsCalls > ProcessGraphics.MaximumCalls : context.Call is >= 500 and <= 503 ? ++networkCalls > ProcessNetwork.MaximumCalls : ++calls > (large ? ProcessFiles.LargeCallBudget : 4096)) { status = 124; break; }
+                    if ((context.Call is >= 600 and <= 607 or >= 613 and <= 615 or 628 or 629 or >= 630 and <= 639 or 645 or 646 or 659 or >= 661 and <= 679) ? ++graphicsCalls > ProcessGraphics.MaximumCalls : context.Call is >= 500 and <= 503 ? ++networkCalls > ProcessNetwork.MaximumCalls : ++calls > (large ? ProcessFiles.LargeCallBudget : 4096)) { status = 124; break; }
                     // A portal grant serves that area's calls as root for this process alone (uid 0 in the
                     // context too, which those handlers read); every other call keeps the program's identity.
-                    bool elevated = Zenith.Core.Portal.ProcessPrivileges.Elevates(pid, context.Call, context.Arg0);
+                    bool elevated = launch is null && Zenith.Core.Portal.ProcessPrivileges.Elevates(pid, context.Call, context.Arg0);
                     ulong ownUid = context.Uid, ownGid = context.Gid;
                     if (elevated) { context.Uid = 0; context.Gid = 0; }
                     var caller = Zenith.Core.Security.CredentialContext.Enter(elevated ? Zenith.Core.Security.Credentials.Root : identity);
                     // Transport reads park like stdin; never hold the filesystem service gate
                     // while waiting for a peer, including send acknowledgements. Staging-file writes stay serialized.
                     bool standard = context.Call is >= 661 and <= 671 or 642 or 643 or 644 or 649 or 651 or 653 or 657 or 658 or 400 or 401 or 402 or 403 or 404 or 410 or 501 or 600 or 601 or 602 or 603 or 604 or 605 or 606 or 607 or 628 or 629 or 630 or 631 or 632 or 633 or 634 or 635 or 636 or 637 or 638 or 639 or 645 or 646 or 659 || (context.Call == 502 && network!.IsConnection(context.Arg0)) || (context.Call == 672 && context.Arg1 is 1 or 3) || ((context.Call is 0 or 1 or 3) && context.Arg0 <= 2);
+                    standard |= context.Call is >= 673 and <= 677 or 679;
                     if (!standard) { Monitor.Enter(s_serviceGate); }
                     try
                     {

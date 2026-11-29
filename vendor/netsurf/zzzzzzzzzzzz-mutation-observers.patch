@@ -1,0 +1,204 @@
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -46,6 +46,8 @@
+ #include "duktape/generics.js.inc"
+ #include "duktape/polyfill.js.inc"
+ #include "duktape/jobs.js.inc"
++#include "duktape/components.js.inc"
++#include "content/handlers/html/private.h"
+ 
+ #include "duktape.h"
+ #include "dukky.h"
+@@ -90,6 +92,7 @@
+ 	unsigned int in_use; /**< The number of times this thread is in use */
+ 	unsigned compile_errors, runtime_errors;
+ 	unsigned job_head, job_count;
++	dom_document *document;
+ 	bool jobs_scheduled;
+ 	jsheap *heap; /**< The heap this thread belongs to */
+ 	duk_context *ctx; /**< The duktape thread context */
+@@ -884,6 +887,80 @@
+ 	duk_pop(ctx);
+ }
+ 
++#define OBSERVER_COLLECT MAGIC(ObserverCollect)
++
++struct mutation_notice {
++        unsigned kind;
++        dom_node *target, *changed, *previous, *next;
++        dom_string *name, *ns, *old;
++        bool removed;
++};
++static void observer_node(duk_context *ctx, dom_node *node)
++{
++        if (node) dukky_push_node(ctx, node);
++        else duk_push_null(ctx);
++}
++static void observer_string(duk_context *ctx, dom_string *s)
++{
++        if (s) dukky_push_dom_string(ctx, s);
++        else duk_push_null(ctx);
++}
++static duk_ret_t observer_collect(duk_context *ctx, void *data)
++{
++        struct mutation_notice *m = data;
++        duk_push_heap_stash(ctx);
++        duk_get_prop_string(ctx, -1, OBSERVER_COLLECT);
++        duk_remove(ctx, -2);
++        duk_push_uint(ctx, m->kind);
++        observer_node(ctx, m->target);
++        observer_node(ctx, m->changed);
++        observer_node(ctx, m->previous);
++        observer_node(ctx, m->next);
++        observer_string(ctx, m->name);
++        observer_string(ctx, m->ns);
++        observer_string(ctx, m->old);
++        duk_push_boolean(ctx, m->removed);
++        duk_call(ctx, 9);
++        return 0;
++}
++static void observer_notice(void *pw, unsigned kind, dom_node *target,
++        dom_node *changed, dom_string *name, dom_string *ns, dom_string *old, bool removed)
++{
++        jsthread *thread = pw;
++        if (!target || thread->pending_destroy || thread->heap->closed) return;
++        struct mutation_notice m = {kind, target, changed, NULL, NULL, name, ns, old, removed};
++        if (changed) {
++                dom_node_get_previous_sibling(changed, &m.previous);
++                dom_node_get_next_sibling(changed, &m.next);
++        }
++        jsheap *heap = dukky_begin_budget(thread->ctx);
++        if (duk_safe_call(thread->ctx, observer_collect, &m, 0, 0) != DUK_EXEC_SUCCESS)
++                thread->runtime_errors++;
++        heap->budget_depth--;
++        dom_node_unref(m.previous);
++        dom_node_unref(m.next);
++        /* A mutation made by the parser may have no active script to finish.
++         * Dispatch only after LibDOM returns to the outer event loop. */
++        if (thread->job_count && !thread->in_use && !thread->jobs_scheduled)
++                thread->jobs_scheduled = guit->misc->schedule(0, dukky_continue_jobs, thread) == NSERROR_OK;
++}
++static duk_ret_t observer_enable(duk_context *ctx)
++{
++        jsthread *thread = dukky_heap(ctx)->owner;
++        if (thread && thread->document && !thread->heap->closed)
++                dom_document_set_observer_hook(thread->document,
++                        duk_require_uint(ctx, 0) & 7, observer_notice, thread);
++        return 0;
++}
++static duk_ret_t observer_register_collector(duk_context *ctx)
++{
++        duk_require_callable(ctx, 0);
++        duk_push_heap_stash(ctx);
++        duk_dup(ctx, 0);
++        duk_put_prop_string(ctx, -2, OBSERVER_COLLECT);
++        return 0;
++}
++
+ struct dukky_document { void *win; void *doc; };
+ 
+ static duk_ret_t dukky_init_document(duk_context *ctx, void *udata)
+@@ -958,7 +1035,13 @@
+ 	duk_put_global_string(ctx, GENERICS_MAGIC);
+ 	/* ..., Win */
+ 	duk_del_prop_string(ctx, -1, "NetSurf");
+-	duk_pop(ctx);
++        duk_pop(ctx);
++        if (duk_peval_lstring(ctx, (const char *)components_js, components_js_len) != DUK_EXEC_SUCCESS)
++                return duk_throw(ctx);
++        duk_push_c_function(ctx, observer_enable, 1);
++        duk_push_c_function(ctx, observer_register_collector, 1);
++        if (dukky_pcall(ctx, 2, true) != DUK_EXEC_SUCCESS) return duk_throw(ctx);
++        duk_pop(ctx);
+ 	/* ... */
+ 
+ 	return 0;
+@@ -980,6 +1063,7 @@
+ 		return NSERROR_INIT_FAILED;
+ 	}
+ 	heap->inline_handlers_allowed = html_allows_inline_handlers(doc_priv);
++	ret->document = (dom_document *)dom_node_ref(((html_content *)doc_priv)->document);
+ 	heap->owner = ret;
+ 	heap->live_threads++;
+ 	*thread = ret;
+@@ -1004,7 +1088,9 @@
+ 		guit->misc->schedule(-1, dukky_continue_jobs, thread);
+ 		thread->jobs_scheduled = false;
+ 	}
+-	thread->job_count = 0;
++	if (thread->document)
++                dom_document_set_observer_hook(thread->document, 0, NULL, NULL);
++        thread->job_count = 0;
+ 	duk_push_heap_stash(CTX);
+ 	duk_del_prop_string(CTX, -1, JOB_QUEUE);
+ 	duk_pop(CTX);
+@@ -1032,6 +1118,10 @@
+ 	assert(thread->pending_destroy == true);
+ 
+ 	(void)js_closethread(thread);
++        if (thread->document) {
++                dom_document_set_observer_hook(thread->document, 0, NULL, NULL);
++                dom_node_unref(thread->document);
++        }
+ 
+ 	/* DOM nodes can outlive their document's script context in the cache. */
+ 	while (heap->listeners) {
+--- a/content/handlers/javascript/WebIDL/dom.idl
++++ b/content/handlers/javascript/WebIDL/dom.idl
+@@ -174,6 +174,8 @@
+   const unsigned short NOTATION_NODE = 12; // historical
+   readonly attribute unsigned short nodeType;
+   readonly attribute DOMString nodeName;
++  readonly attribute boolean isConnected;
++  Node getRootNode(optional object options);
+ 
+   readonly attribute DOMString? baseURI;
+ 
+--- a/content/handlers/javascript/duktape/Node.bnd
++++ b/content/handlers/javascript/duktape/Node.bnd
+@@ -27,6 +27,45 @@
+ fini Node()
+ %{
+ 	dom_node_unref(priv->node);
++%}
++
++prologue Node() %{
++static dom_node *dukky_root_node(dom_node *initial, bool composed)
++{
++        dom_node *node = dom_node_ref(initial);
++        for (;;) {
++                dom_node *parent = NULL;
++                dom_node_get_parent_node(node, &parent);
++                if (!parent && composed) dom_shadow_get_host(node, &parent);
++                if (!parent) return node;
++                dom_node_unref(node);
++                node = parent;
++        }
++}
++%}
++
++getter Node::isConnected()
++%{
++        dom_node *root = dukky_root_node(priv->node, true);
++        dom_node_type type;
++        bool connected = dom_node_get_node_type(root, &type) == DOM_NO_ERR && type == DOM_DOCUMENT_NODE;
++        dom_node_unref(root);
++        duk_push_boolean(ctx, connected);
++        return 1;
++%}
++
++method Node::getRootNode()
++%{
++        bool composed = false;
++        if (duk_is_object(ctx, 0)) {
++                duk_get_prop_string(ctx, 0, "composed");
++                composed = duk_to_boolean(ctx, -1);
++                duk_pop(ctx);
++        }
++        dom_node *root = dukky_root_node(priv->node, composed);
++        dukky_push_node(ctx, root);
++        dom_node_unref(root);
++        return 1;
+ %}
+ 
+ getter Node::nodeType()

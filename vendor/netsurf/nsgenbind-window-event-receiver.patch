@@ -1,0 +1,11 @@
+--- a/src/duk-libdom-interface.c
++++ b/src/duk-libdom-interface.c
+@@ -385,6 +385,8 @@
+         if (is_global) {
+                 outputf(outc,
+                         "\tduk_push_global_object(ctx);\n");
++        } else if (strcmp(class_name, "event_target") == 0) {
++                outputf(outc, "\tdukky_event_target_this(ctx);\n");
+         } else {
+                 outputf(outc,
+                         "\tduk_push_this(ctx);\n");

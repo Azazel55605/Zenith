@@ -7,6 +7,50 @@ internal static class NetworkBulkFixup
     private const string Count = "ZenithReceiveCount", Copy = "ZenithCopyPrefix";
     private const string TcpType = "Cosmos.Kernel.System.Network.TCP.Tcp";
 
+    // The device one-shot used by the pinned connect/close wait can remain active
+    // while scheduler ticks continue. A sleeping socket owner must yield to the
+    // desktop/network pump, and the timeout must advance independently of it.
+    public static bool AdaptTimedWait(TypeDefinition tcp, TypeDefinition support)
+    {
+        var wait = tcp.Methods.Single(m => m.Name == "WaitStatus" && m.Parameters.Count == 2);
+        var body = wait.Body;
+        var status = tcp.Methods.Single(m => m.Name == "get_Status");
+        if (wait.ReturnType.MetadataType != MetadataType.Boolean ||
+            wait.Parameters[1].ParameterType.MetadataType != MetadataType.Int32 ||
+            wait.Parameters[0].ParameterType.FullName != status.ReturnType.FullName)
+        { throw new InvalidOperationException("Cosmos timed TCP wait signature changed"); }
+        if (body.Instructions.Any(i => i.Operand is MethodReference m && m.DeclaringType.FullName == support.FullName))
+        {
+            if (body.Instructions.Count(i => Calls(i, "Pause")) != 1 || body.Instructions.Count(i => Calls(i, "Deadline")) != 1)
+            { throw new InvalidOperationException("Incomplete timed TCP wait adaptation"); }
+            return false;
+        }
+        if (body.HasExceptionHandlers || body.Instructions.Count(i => i.Operand is MethodReference m &&
+                m.DeclaringType.FullName == "Cosmos.Kernel.System.Timer.TimerManager" && m.Name == "Wait") != 1)
+        { throw new InvalidOperationException("Cosmos timed TCP wait body changed"); }
+        body.Instructions.Clear();
+        body.Variables.Clear();
+        body.Variables.Add(new VariableDefinition(tcp.Module.TypeSystem.Int64));
+        var il = body.GetILProcessor();
+        var compare = il.Create(OpCodes.Ldarg_0);
+        var success = il.Create(OpCodes.Ldc_I4_1);
+        il.Emit(OpCodes.Ldarg_2);
+        il.Emit(OpCodes.Call, tcp.Module.ImportReference(support.Methods.Single(m => m.Name == "Deadline")));
+        il.Emit(OpCodes.Stloc_0);
+        il.Append(compare);
+        il.Emit(OpCodes.Call, status);
+        il.Emit(OpCodes.Ldarg_1);
+        il.Emit(OpCodes.Beq, success);
+        il.Emit(OpCodes.Ldloc_0);
+        il.Emit(OpCodes.Call, tcp.Module.ImportReference(support.Methods.Single(m => m.Name == "Pause")));
+        il.Emit(OpCodes.Brtrue, compare);
+        il.Emit(OpCodes.Ldc_I4_0);
+        il.Emit(OpCodes.Ret);
+        il.Append(success);
+        il.Emit(OpCodes.Ret);
+        return true;
+    }
+
     // A recursive network update defers sends, and the pinned drain walks the list
     // backwards. A receive burst consequently puts cumulative ACKs on the wire in
     // reverse order. Keep the original bounded pass and all seven send/remove paths.

@@ -1,0 +1,130 @@
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -217,6 +217,7 @@
+ CORESTRING_DOM_STRING(classid);
+ CORESTRING_DOM_STRING(click);
+ CORESTRING_DOM_STRING(close);
++CORESTRING_DOM_STRING(base);
+ CORESTRING_DOM_STRING(codebase);
+ CORESTRING_DOM_STRING(color);
+ CORESTRING_DOM_STRING(cols);
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -110,6 +110,7 @@
+ 
+ 	/** Base URL (may be a copy of content->url). */
+ 	struct nsurl *base_url;
++	dom_node *base_element; /* first connected HTML base with an href */
+ 	/** Base target */
+ 	char *base_target;
+ 
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -1337,6 +1337,7 @@
+ 
+ 	if (html->base_url)
+ 		nsurl_unref(html->base_url);
++	dom_node_unref(html->base_element);
+ 
+ 	/* At this point we can be moderately confident the JS is offline
+ 	 * so we destroy the JS thread.
+--- a/content/handlers/html/dom_event.c
++++ b/content/handlers/html/dom_event.c
+@@ -45,6 +45,49 @@
+ #include "html/dom_event.h"
+ 
+ 
++/* All relative resources and hyperlink properties use the first base[href]
++ * in document order. The fallback is the document URL, including when CSP
++ * rejects the first base. A detached base no longer influences navigation. */
++static void html_update_document_base(html_content *html)
++{
++	dom_nodelist *bases = NULL;
++	if (!html->document || dom_document_get_elements_by_tag_name(html->document,
++			corestring_dom_base, &bases) != DOM_NO_ERR || !bases) return;
++	nsurl *document_url = content_get_url(&html->base);
++	nsurl *base = nsurl_ref(document_url);
++	dom_node *first = NULL;
++	for (uint32_t index = 0; ; ++index) {
++		dom_node *node = NULL;
++		dom_string *href = NULL;
++		dom_string *ns = NULL;
++		if (dom_nodelist_item(bases, index, &node) != DOM_NO_ERR || !node) break;
++		bool html_node = dom_node_get_namespace(node, &ns) == DOM_NO_ERR &&
++				(!ns || dom_string_isequal(ns, corestring_dom_html_namespace));
++		dom_string_unref(ns);
++		if (html_node &&
++		    dom_element_get_attribute(node, corestring_dom_href, &href) == DOM_NO_ERR && href) {
++			nsurl *url = NULL;
++			first = node;
++			if (nsurl_join(document_url, dom_string_data(href), &url) == NSERROR_OK) {
++				bool allowed = nsurl_get_scheme_type(url) != NSURL_SCHEME_DATA &&
++						strncmp(nsurl_access(url), "javascript:", 11) != 0 &&
++						(!html->restrict_base_to_self || nsurl_compare(document_url,
++							url, NSURL_SCHEME | NSURL_HOST | NSURL_PORT));
++				if (allowed) { nsurl_unref(base); base = url; }
++				else nsurl_unref(url);
++			}
++			dom_string_unref(href);
++			break;
++		}
++		dom_node_unref(node);
++	}
++	dom_nodelist_unref(bases);
++	dom_node_unref(html->base_element);
++	html->base_element = first;
++	nsurl_unref(html->base_url);
++	html->base_url = base;
++}
++
+ /**
+  * process a base element being inserted into the DOM
+  *
+@@ -57,27 +100,7 @@
+ 	dom_exception exc; /* returned by libdom functions */
+ 	dom_string *atr_string;
+ 
+-	/* get href attribute if present */
+-	exc = dom_element_get_attribute(node, corestring_dom_href, &atr_string);
+-	if ((exc == DOM_NO_ERR) && (atr_string != NULL)) {
+-		nsurl *url;
+-		nserror error;
+-
+-		/* get url from string */
+-		nsurl *document_url = content_get_url(&htmlc->base);
+-		error = nsurl_join(document_url, dom_string_data(atr_string), &url);
+-		dom_string_unref(atr_string);
+-		if (error == NSERROR_OK && htmlc->restrict_base_to_self &&
+-				!nsurl_compare(document_url, url, NSURL_SCHEME | NSURL_HOST | NSURL_PORT)) {
+-			nsurl_unref(url);
+-		} else if (error == NSERROR_OK) {
+-			if (htmlc->base_url != NULL) {
+-				nsurl_unref(htmlc->base_url);
+-			}
+-			htmlc->base_url = url;
+-		}
+-	}
+-
++	html_update_document_base(htmlc);
+ 
+ 	/* get target attribute if present and not already set */
+ 	if (htmlc->base_target != NULL) {
+@@ -716,6 +739,8 @@
+ 			dom_node_unref(node);
+ 			return;
+ 		}
++		if (htmlc->base_element && !html_node_is_connected(htmlc, htmlc->base_element))
++			html_update_document_base(htmlc);
+ 		/* Class, text, child-list and attribute edits all dispatch this event.
+ 		 * Let the listener return before replacing its hit-test boxes. */
+ 		if (htmlc->enable_scripting && !htmlc->dom_modified &&
+@@ -739,6 +764,9 @@
+ 			}
+ 
+ 			switch (tag_type) {
++			case DOM_HTML_ELEMENT_TYPE_BASE:
++				html_update_document_base(htmlc);
++				break;
+ 			case DOM_HTML_ELEMENT_TYPE_STYLE:
+ 				if (nsoption_bool(author_level_css)) {
+ 					html_css_update_style(htmlc,

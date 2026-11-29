@@ -1,0 +1,178 @@
+--- a/src/parse/properties/properties.gen
++++ b/src/parse/properties/properties.gen
+@@ -129,9 +129,9 @@
+ 
+ outline_width:CSS_PROP_OUTLINE_WIDTH WRAP:css__parse_border_side_width
+ 
+-overflow_x:CSS_PROP_OVERFLOW_X IDENT:( INHERIT: INITIAL: REVERT: UNSET: VISIBLE:0,OVERFLOW_VISIBLE HIDDEN:0,OVERFLOW_HIDDEN SCROLL:0,OVERFLOW_SCROLL AUTO:0,OVERFLOW_AUTO  IDENT:)
+-
+-overflow_y:CSS_PROP_OVERFLOW_Y IDENT:( INHERIT: INITIAL: REVERT: UNSET: VISIBLE:0,OVERFLOW_VISIBLE HIDDEN:0,OVERFLOW_HIDDEN SCROLL:0,OVERFLOW_SCROLL AUTO:0,OVERFLOW_AUTO  IDENT:)
++overflow_x:CSS_PROP_OVERFLOW_X IDENT:( INHERIT: INITIAL: REVERT: UNSET: VISIBLE:0,OVERFLOW_VISIBLE HIDDEN:0,OVERFLOW_HIDDEN SCROLL:0,OVERFLOW_SCROLL AUTO:0,OVERFLOW_AUTO CLIP:0,OVERFLOW_CLIP  IDENT:)
++
++overflow_y:CSS_PROP_OVERFLOW_Y IDENT:( INHERIT: INITIAL: REVERT: UNSET: VISIBLE:0,OVERFLOW_VISIBLE HIDDEN:0,OVERFLOW_HIDDEN SCROLL:0,OVERFLOW_SCROLL AUTO:0,OVERFLOW_AUTO CLIP:0,OVERFLOW_CLIP  IDENT:)
+ 
+ 
+ page_break_after:CSS_PROP_PAGE_BREAK_AFTER IDENT:( INHERIT: INITIAL: REVERT: UNSET: AUTO:0,PAGE_BREAK_AFTER_AUTO ALWAYS:0,PAGE_BREAK_AFTER_ALWAYS AVOID:0,PAGE_BREAK_AFTER_AVOID LEFT:0,PAGE_BREAK_AFTER_LEFT RIGHT:0,PAGE_BREAK_AFTER_RIGHT IDENT:)
+--- a/include/libcss/properties.h
++++ b/include/libcss/properties.h
+@@ -753,7 +753,8 @@
+ 	CSS_OVERFLOW_VISIBLE			= 0x1,
+ 	CSS_OVERFLOW_HIDDEN			= 0x2,
+ 	CSS_OVERFLOW_SCROLL			= 0x3,
+-	CSS_OVERFLOW_AUTO			= 0x4
++	CSS_OVERFLOW_AUTO			= 0x4,
++	CSS_OVERFLOW_CLIP			= 0x5
+ };
+ 
+ enum css_orphans_e {
+--- a/src/bytecode/opcodes.h
++++ b/src/bytecode/opcodes.h
+@@ -608,7 +608,8 @@
+ 	OVERFLOW_VISIBLE		= 0x0000,
+ 	OVERFLOW_HIDDEN			= 0x0001,
+ 	OVERFLOW_SCROLL			= 0x0002,
+-	OVERFLOW_AUTO			= 0x0003
++	OVERFLOW_AUTO			= 0x0003,
++	OVERFLOW_CLIP			= 0x0004
+ };
+ 
+ enum op_padding {
+--- a/src/select/properties/overflow_x.c
++++ b/src/select/properties/overflow_x.c
+@@ -23,6 +23,9 @@
+ 
+ 	if (hasFlagValue(opv) == false) {
+ 		switch (getValue(opv)) {
++		case OVERFLOW_CLIP:
++			value = CSS_OVERFLOW_CLIP;
++			break;
+ 		case OVERFLOW_VISIBLE:
+ 			value = CSS_OVERFLOW_VISIBLE;
+ 			break;
+--- a/src/select/properties/overflow_y.c
++++ b/src/select/properties/overflow_y.c
+@@ -23,6 +23,9 @@
+ 
+ 	if (hasFlagValue(opv) == false) {
+ 		switch (getValue(opv)) {
++		case OVERFLOW_CLIP:
++			value = CSS_OVERFLOW_CLIP;
++			break;
+ 		case OVERFLOW_VISIBLE:
+ 			value = CSS_OVERFLOW_VISIBLE;
+ 			break;
+--- a/src/select/computed.c
++++ b/src/select/computed.c
+@@ -886,14 +886,24 @@
+ 	return get_padding_left(style, length, unit);
+ }
+ 
++/* A scrollable opposite axis changes visible to auto, and clip to hidden. */
++static uint8_t overflow_axis(uint8_t axis, uint8_t other)
++{
++	if (other != CSS_OVERFLOW_VISIBLE && other != CSS_OVERFLOW_CLIP) {
++		if (axis == CSS_OVERFLOW_VISIBLE) return CSS_OVERFLOW_AUTO;
++		if (axis == CSS_OVERFLOW_CLIP) return CSS_OVERFLOW_HIDDEN;
++	}
++	return axis;
++}
++
+ uint8_t css_computed_overflow_x(const css_computed_style *style)
+ {
+-	return get_overflow_x(style);
++	return overflow_axis(get_overflow_x(style), get_overflow_y(style));
+ }
+ 
+ uint8_t css_computed_overflow_y(const css_computed_style *style)
+ {
+-	return get_overflow_y(style);
++	return overflow_axis(get_overflow_y(style), get_overflow_x(style));
+ }
+ 
+ uint8_t css_computed_position(const css_computed_style *style)
+--- a/src/parse/properties/overflow.c
++++ b/src/parse/properties/overflow.c
+@@ -31,68 +31,21 @@
+ 		const parserutils_vector *vector, int32_t *ctx,
+ 		css_style *result)
+ {
+-	int32_t orig_ctx = *ctx;
+-	css_error error1, error2 = CSS_OK;
+-	const css_token *token;
+-	enum flag_value flag_value;
+-	bool match;
+-
+-	token = parserutils_vector_iterate(vector, ctx);
+-	if ((token == NULL) || ((token->type != CSS_TOKEN_IDENT))) {
+-		*ctx = orig_ctx;
++	int32_t first = *ctx, pos = first;
++	const css_token *x = parserutils_vector_peek(vector, first);
++	if (!x) return CSS_INVALID;
++	css_error err = css__parse_overflow_x(c, vector, &pos, result);
++	if (err != CSS_OK) return err;
++	consumeWhitespace(vector, &pos);
++	const css_token *y = parserutils_vector_peek(vector, pos);
++	if (!y || tokenIsChar(y, '!')) {
++		/* A single value applies to both axes. */
++		pos = first;
++	} else if (get_css_flag_value(c, x) != FLAG_VALUE__NONE ||
++	           get_css_flag_value(c, y) != FLAG_VALUE__NONE) {
+ 		return CSS_INVALID;
+ 	}
+-
+-	flag_value = get_css_flag_value(c, token);
+-
+-	if (flag_value != FLAG_VALUE__NONE) {
+-		error1 = css_stylesheet_style_flag_value(result, flag_value,
+-				CSS_PROP_OVERFLOW_X);
+-		error2 = css_stylesheet_style_flag_value(result, flag_value,
+-				CSS_PROP_OVERFLOW_Y);
+-
+-	} else if ((lwc_string_caseless_isequal(token->idata,
+-			c->strings[VISIBLE], &match) == lwc_error_ok &&
+-			match)) {
+-		error1 = css__stylesheet_style_appendOPV(result,
+-				CSS_PROP_OVERFLOW_X, 0, OVERFLOW_VISIBLE);
+-		error2 = css__stylesheet_style_appendOPV(result,
+-				CSS_PROP_OVERFLOW_Y, 0, OVERFLOW_VISIBLE);
+-
+-	} else if ((lwc_string_caseless_isequal(token->idata,
+-			c->strings[HIDDEN], &match) == lwc_error_ok &&
+-			match)) {
+-		error1 = css__stylesheet_style_appendOPV(result,
+-				CSS_PROP_OVERFLOW_X, 0, OVERFLOW_HIDDEN);
+-		error2 = css__stylesheet_style_appendOPV(result,
+-				CSS_PROP_OVERFLOW_Y, 0, OVERFLOW_HIDDEN);
+-
+-	} else if ((lwc_string_caseless_isequal(token->idata,
+-			c->strings[SCROLL], &match) == lwc_error_ok &&
+-			match)) {
+-		error1 = css__stylesheet_style_appendOPV(result,
+-				CSS_PROP_OVERFLOW_X, 0, OVERFLOW_SCROLL);
+-		error2 = css__stylesheet_style_appendOPV(result,
+-				CSS_PROP_OVERFLOW_Y, 0, OVERFLOW_SCROLL);
+-
+-	} else if ((lwc_string_caseless_isequal(token->idata,
+-			c->strings[AUTO], &match) == lwc_error_ok &&
+-			match)) {
+-		error1 = css__stylesheet_style_appendOPV(result,
+-				CSS_PROP_OVERFLOW_X, 0, OVERFLOW_AUTO);
+-		error2 = css__stylesheet_style_appendOPV(result,
+-				CSS_PROP_OVERFLOW_Y, 0, OVERFLOW_AUTO);
+-
+-	} else {
+-		error1 = CSS_INVALID;
+-	}
+-
+-	if (error2 != CSS_OK)
+-		error1 = error2;
+-
+-	if (error1 != CSS_OK)
+-		*ctx = orig_ctx;
+-
+-	return error1;
++	err = css__parse_overflow_y(c, vector, &pos, result);
++	if (err == CSS_OK) *ctx = pos;
++	return err;
+ }
+-

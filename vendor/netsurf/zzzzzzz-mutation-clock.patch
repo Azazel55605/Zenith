@@ -1,0 +1,18 @@
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -569,6 +569,7 @@
+ 		return libdom_hubbub_error_to_nserror(error);
+ 	}
+ 
++	dom_document_defer_unobserved_mutation_timestamps(c->document);
+ 	err = dom_node_set_user_data(c->document,
+ 				     corestring_dom___ns_key_html_content_data,
+ 				     c, html_document_user_data_handler,
+@@ -751,6 +752,7 @@
+ 
+ 	}
+ 
++	dom_document_defer_unobserved_mutation_timestamps(html->document);
+ 	source_data = content__get_source_data(c, &source_size);
+ 
+ 	/* Reprocess all the data.  This is safe because

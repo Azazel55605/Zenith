@@ -1,0 +1,268 @@
+--- a/src/select/mq.h
++++ b/src/select/mq.h
+@@ -10,6 +10,7 @@
+ #define css_select_mq_h_
+ 
+ #include <libcss/math.h>
++#include <strings.h>
+ #include "select/helpers.h"
+ #include "select/strings.h"
+ #include "select/unit.h"
+@@ -42,49 +43,36 @@
+ 	}
+ }
+ 
+-static inline bool mq_match_feature_range_length_op1(css_mq_feature_op op,
+-		const css_mq_value *value, css_fixed client_len, const css_unit_ctx *units)
+-{
+-	double bound;
+-	return mq_length(value, units, &bound) && mq_compare_lengths(bound, op, (double)client_len / F_1);
+-}
+-
+-static inline bool mq_match_feature_range_length_op2(css_mq_feature_op op,
+-		const css_mq_value *value, css_fixed client_len, const css_unit_ctx *units)
+-{
+-	if (op == CSS_MQ_FEATURE_OP_UNUSED) return true;
+-	double bound;
+-	return mq_length(value, units, &bound) && mq_compare_lengths((double)client_len / F_1, op, bound);
+-}
+-
+-static inline bool mq_match_feature_eq_ident_op1(
+-		css_mq_feature_op op,
+-		const css_mq_value *value,
+-		lwc_string *client_value)
+-{
+-	bool is_match;
+-
+-	if (value->type != CSS_MQ_VALUE_TYPE_IDENT) {
+-		return false;
+-	}
+-
+-	if (value->data.ident == NULL || client_value == NULL) {
+-		return false;
+-	}
+-
+-	switch (op) {
+-	case CSS_MQ_FEATURE_OP_EQ:
+-		return (lwc_string_caseless_isequal(value->data.ident,
+-				client_value, &is_match) == lwc_error_ok) &&
+-				is_match;
+-	default:
+-		return false;
+-	}
++/* Invalid or unsupported features stay unknown when negated (MQ4 section 3.1). */
++typedef enum { MQ_FALSE, MQ_TRUE, MQ_UNKNOWN } mq_truth;
++
++static inline mq_truth mq_match_length(const css_mq_feature *feat,
++		css_fixed viewport, const css_unit_ctx *units)
++{
++	if (feat->op == CSS_MQ_FEATURE_OP_BOOL) return viewport != 0;
++	double first, second = 0, size = (double)viewport / F_1;
++	if (!mq_length(&feat->value, units, &first) ||
++	    (feat->op2 != CSS_MQ_FEATURE_OP_UNUSED &&
++	     !mq_length(&feat->value2, units, &second))) return MQ_UNKNOWN;
++	return mq_compare_lengths(first, feat->op, size) &&
++			(feat->op2 == CSS_MQ_FEATURE_OP_UNUSED ||
++			 mq_compare_lengths(size, feat->op2, second));
++}
++
++static inline mq_truth mq_match_keyword(const css_mq_feature *feat,
++		const char *first, const char *second, const char *actual)
++{
++	if (feat->op == CSS_MQ_FEATURE_OP_BOOL) return MQ_TRUE;
++	if (feat->op != CSS_MQ_FEATURE_OP_EQ || feat->op2 != CSS_MQ_FEATURE_OP_UNUSED ||
++	    feat->value.type != CSS_MQ_VALUE_TYPE_IDENT || !feat->value.data.ident) return MQ_UNKNOWN;
++	const char *wanted = lwc_string_data(feat->value.data.ident);
++	if (strcasecmp(wanted, first) && strcasecmp(wanted, second)) return MQ_UNKNOWN;
++	return actual && !strcasecmp(wanted, actual);
+ }
+ 
+ /* Compare value / 1 or numerator / denominator to viewport width / height
+  * without rounding either ratio. Both fixed-point factors fit in 32 bits. */
+-static inline bool mq_match_ratio(const css_mq_value *value, css_mq_feature_op op,
++static inline mq_truth mq_match_ratio(const css_mq_value *value, css_mq_feature_op op,
+ 		const css_media *media, bool second)
+ {
+ 	css_mq_ratio ratio;
+@@ -93,7 +81,7 @@
+ 	} else if (value->type == CSS_MQ_VALUE_TYPE_NUM && value->data.number >= 0) {
+ 		ratio = (css_mq_ratio){value->data.number, INTTOFIX(1)};
+ 	} else {
+-		return false;
++		return MQ_UNKNOWN;
+ 	}
+ 	if ((ratio.numerator == 0 && ratio.denominator == 0) ||
+ 	    (media->width == 0 && media->height == 0)) return false;
+@@ -117,65 +105,35 @@
+  * \param[in] feat      Condition to match.
+  * \param[in] unit_ctx  Current unit conversion context.
+  * \param[in] media     Current media spec, to check against feat.
+- * \return true if condition matches, otherwise false.
+- */
+-static inline bool mq_match_feature(
++ * \return the result of evaluating the condition in three-valued logic.
++ */
++static inline mq_truth mq_match_feature(
+ 		const css_mq_feature *feat,
+ 		const css_unit_ctx *unit_ctx,
+ 		const css_media *media,
+ 		const css_select_strings *str)
+ {
+ 	bool match;
+-
+-	/* TODO: Use interned string for comparison. */
+-	if (lwc_string_isequal(feat->name,
+-			str->width, &match) == lwc_error_ok &&
+-			match == true) {
+-		if (feat->op == CSS_MQ_FEATURE_OP_BOOL) return media->width != 0;
+-		if (!mq_match_feature_range_length_op1(feat->op, &feat->value,
+-					media->width, unit_ctx)) {
+-			return false;
+-		}
+-		return mq_match_feature_range_length_op2(feat->op2,
+-				&feat->value2, media->width, unit_ctx);
+-
+-	} else if (lwc_string_isequal(feat->name,
+-			str->height, &match) == lwc_error_ok &&
+-			match == true) {
+-		if (feat->op == CSS_MQ_FEATURE_OP_BOOL) return media->height != 0;
+-		if (!mq_match_feature_range_length_op1(feat->op, &feat->value,
+-				media->height, unit_ctx)) {
+-			return false;
+-		}
+-
+-		return mq_match_feature_range_length_op2(feat->op2,
+-				&feat->value2, media->height, unit_ctx);
+-
+-	} else if (lwc_string_isequal(feat->name, str->orientation, &match) == lwc_error_ok && match) {
+-		if (feat->op == CSS_MQ_FEATURE_OP_BOOL) return true;
+-		return feat->op2 == CSS_MQ_FEATURE_OP_UNUSED &&
+-			mq_match_feature_eq_ident_op1(feat->op, &feat->value,
+-				media->width > media->height ? str->landscape : str->portrait);
+-	} else if (lwc_string_isequal(feat->name, str->aspect_ratio, &match) == lwc_error_ok && match) {
++	if (lwc_string_isequal(feat->name, str->width, &match) == lwc_error_ok && match)
++		return mq_match_length(feat, media->width, unit_ctx);
++	if (lwc_string_isequal(feat->name, str->height, &match) == lwc_error_ok && match)
++		return mq_match_length(feat, media->height, unit_ctx);
++	if (lwc_string_isequal(feat->name, str->orientation, &match) == lwc_error_ok && match)
++		return mq_match_keyword(feat, lwc_string_data(str->landscape),
++				lwc_string_data(str->portrait), lwc_string_data(
++				media->width > media->height ? str->landscape : str->portrait));
++	if (lwc_string_isequal(feat->name, str->aspect_ratio, &match) == lwc_error_ok && match) {
+ 		if (feat->op == CSS_MQ_FEATURE_OP_BOOL) return media->width > 0;
+-		return mq_match_ratio(&feat->value, feat->op, media, false) &&
+-			(feat->op2 == CSS_MQ_FEATURE_OP_UNUSED ||
+-			 mq_match_ratio(&feat->value2, feat->op2, media, true));
+-	} else if (lwc_string_isequal(feat->name,
+-			str->prefers_color_scheme, &match) == lwc_error_ok &&
+-			match == true) {
+-		if (mq_match_feature_eq_ident_op1(feat->op, &feat->value,
+-				media->prefers_color_scheme) ||
+-		    feat->op == CSS_MQ_FEATURE_OP_BOOL) {
+-			return true;
+-		}
+-
+-		return false;
+-	}
+-
+-	/* TODO: Look at other feature names. */
+-
+-	return false;
++		mq_truth first = mq_match_ratio(&feat->value, feat->op, media, false);
++		if (feat->op2 == CSS_MQ_FEATURE_OP_UNUSED) return first;
++		mq_truth second = mq_match_ratio(&feat->value2, feat->op2, media, true);
++		if (first == MQ_UNKNOWN || second == MQ_UNKNOWN) return MQ_UNKNOWN;
++		return first && second;
++	}
++	if (lwc_string_isequal(feat->name, str->prefers_color_scheme, &match) == lwc_error_ok && match)
++		return mq_match_keyword(feat, "light", "dark", media->prefers_color_scheme ?
++				lwc_string_data(media->prefers_color_scheme) : NULL);
++	return MQ_UNKNOWN;
+ }
+ 
+ /**
+@@ -184,19 +142,21 @@
+  * \param[in] cond      Condition to match.
+  * \param[in] unit_ctx  Current unit conversion context.
+  * \param[in] media     Current media spec, to check against cond.
+- * \return true if condition matches, otherwise false.
+- */
+-static inline bool mq_match_condition(
++ * \return the result of evaluating the condition in three-valued logic.
++ */
++static inline mq_truth mq_match_condition(
+ 		const css_mq_cond *cond,
+ 		const css_unit_ctx *unit_ctx,
+ 		const css_media *media,
+ 		const css_select_strings *str)
+ {
+-	bool matched = !cond->op;
++	mq_truth matched = cond->op ? MQ_FALSE : MQ_TRUE;
+ 
+ 	for (uint32_t i = 0; i < cond->nparts; i++) {
+-		bool part_matched;
+-		if (cond->parts[i]->type == CSS_MQ_FEATURE) {
++		mq_truth part_matched;
++		if (cond->parts[i] == NULL) {
++			part_matched = MQ_UNKNOWN; /* <general-enclosed> */
++		} else if (cond->parts[i]->type == CSS_MQ_FEATURE) {
+ 			part_matched = mq_match_feature(
+ 					cond->parts[i]->data.feat,
+ 					unit_ctx, media, str);
+@@ -207,22 +167,15 @@
+ 					unit_ctx, media, str);
+ 		}
+ 
+-		if (cond->op) {
+-			/* OR */
+-			matched |= part_matched;
+-			if (matched) {
+-				break; /* Short-circuit */
+-			}
+-		} else {
+-			/* AND */
+-			matched &= part_matched;
+-			if (!matched) {
+-				break; /* Short-circuit */
+-			}
+-		}
+-	}
+-
+-	return matched != cond->negate;
++		/* An OR is true on the first true operand. An AND is false on
++		 * the first false operand. Otherwise retain any unknown operand. */
++		if (part_matched == (cond->op ? MQ_TRUE : MQ_FALSE)) {
++			matched = part_matched;
++			break;
++		}
++		if (part_matched == MQ_UNKNOWN) matched = MQ_UNKNOWN;
++	}
++	return matched == MQ_UNKNOWN ? MQ_UNKNOWN : (matched != cond->negate);
+ }
+ 
+ /**
+@@ -243,15 +196,15 @@
+ 		const css_select_strings *str)
+ {
+ 	for (; m != NULL; m = m->next) {
+-		/* Check type */
+-		if (!!(m->type & media->type) != m->negate_type) {
+-			if (m->cond == NULL ||
+-					mq_match_condition(m->cond,
+-							unit_ctx, media, str)) {
+-				/* We have a match, no need to look further. */
+-				return true;
+-			}
+-		}
++		/* A leading "not" negates the entire query. A different media
++		 * type makes the conjunction false regardless of its condition. */
++		mq_truth matched = MQ_FALSE;
++		if (m->type & media->type) {
++			matched = m->cond ? mq_match_condition(m->cond, unit_ctx,
++					media, str) : MQ_TRUE;
++		}
++		if (matched != MQ_UNKNOWN && (matched != m->negate_type))
++			return true;
+ 	}
+ 
+ 	return false;

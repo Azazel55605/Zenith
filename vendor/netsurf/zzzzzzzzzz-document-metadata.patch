@@ -1,0 +1,131 @@
+--- a/content/handlers/javascript/duktape/Document.bnd
++++ b/content/handlers/javascript/duktape/Document.bnd
+@@ -17,11 +17,85 @@
+ #include "html/private.h"
+ #include "content/urldb.h"
+ 
++
++static struct html_content *document_content(dom_node *node)
++{
++	struct html_content *html = NULL;
++	dom_node_get_user_data(node, corestring_dom___ns_key_html_content_data, &html);
++	return html;
++}
++
++static int document_url(duk_context *ctx, dom_node *node)
++{
++	struct html_content *html = document_content(node);
++	nsurl *url = html ? content_get_url(&html->base) : NULL;
++	duk_push_string(ctx, url ? nsurl_access(url) : "about:blank");
++	return 1;
++}
++
++static int document_charset(duk_context *ctx, dom_node *node)
++{
++	struct html_content *html = document_content(node);
++	const char *encoding = html ? html->encoding : NULL;
++	if (!encoding && html && html->parser)
++		encoding = dom_hubbub_parser_get_encoding(html->parser, &html->encoding_source);
++	duk_push_string(ctx, encoding ? encoding : "UTF-8");
++	return 1;
++}
++
+ #define HANDLER_MAGIC MAGIC(HANDLER_MAP)
+ %}
+ 
+ 
+ init Document(struct dom_document *document::node);
++
++getter Document::URL()
++%{
++	return document_url(ctx, priv->parent.node);
++%}
++
++getter Document::documentURI()
++%{
++	return document_url(ctx, priv->parent.node);
++%}
++
++getter Document::characterSet()
++%{
++	return document_charset(ctx, priv->parent.node);
++%}
++
++getter Document::inputEncoding()
++%{
++	return document_charset(ctx, priv->parent.node);
++%}
++
++getter Document::contentType()
++%{
++	struct html_content *html = document_content(priv->parent.node);
++	duk_push_string(ctx, html && html->base.mime_type ? lwc_string_data(html->base.mime_type) : "text/html");
++	return 1;
++%}
++
++getter Document::compatMode()
++%{
++	dom_document_quirks_mode mode = DOM_DOCUMENT_QUIRKS_MODE_NONE;
++	dom_document_get_quirks_mode(priv->parent.node, &mode);
++	duk_push_string(ctx, mode == DOM_DOCUMENT_QUIRKS_MODE_FULL ? "BackCompat" : "CSS1Compat");
++	return 1;
++%}
++
++getter Document::referrer()
++%{
++	dom_string *referrer = NULL;
++	dom_html_document_get_referrer(priv->parent.node, &referrer);
++	if (referrer) {
++		dukky_push_dom_string(ctx, referrer);
++		dom_string_unref(referrer);
++	} else {
++		duk_push_string(ctx, "");
++	}
++	return 1;
++%}
+ 
+ getter Document::currentScript()
+ %{
+--- a/content/handlers/javascript/duktape/Node.bnd
++++ b/content/handlers/javascript/duktape/Node.bnd
+@@ -11,6 +11,8 @@
+ class Node {
+ 	private dom_node *node;
+ 	prologue %{
++#include "utils/corestrings.h"
++#include "html/private.h"
+ 
+ %};
+ };
+@@ -50,13 +52,13 @@
+ 
+ getter Node::baseURI()
+ %{
+-	dom_exception exc;
+-	dom_string *base = NULL;
+-	exc = dom_node_get_base(priv->node, &base);
+-	if (exc != DOM_NO_ERR) return 0;
+-	assert(base != NULL);
+-	dukky_push_dom_string(ctx, base);
+-	dom_string_unref(base);
++	dom_node *owner = NULL;
++	struct html_content *html = NULL;
++	dom_node_get_owner_document(priv->node, &owner);
++	dom_node_get_user_data(owner ? owner : priv->node, corestring_dom___ns_key_html_content_data, &html);
++	if (owner)
++		dom_node_unref(owner);
++	duk_push_string(ctx, html && html->base_url ? nsurl_access(html->base_url) : "about:blank");
+ 	return 1;
+ %}
+ 
+--- a/content/handlers/javascript/WebIDL/html.idl
++++ b/content/handlers/javascript/WebIDL/html.idl
+@@ -1647,7 +1647,7 @@
+   DOMString btoa(DOMString btoa);
+   DOMString atob(DOMString atob);
+ };
+-Window implements WindowBase64;
++// The Window receives the HTML base64 algorithms from the bundled web built-ins.
+ WorkerGlobalScope implements WindowBase64;
+ 
+ [NoInterfaceObject, Exposed=(Window,Worker)]

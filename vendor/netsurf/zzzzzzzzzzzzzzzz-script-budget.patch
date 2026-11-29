@@ -1,0 +1,74 @@
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -84,6 +84,7 @@
+ 	unsigned int live_threads; /**< number of live threads */
+ 	uint64_t exec_start_time;
+ 	unsigned budget_depth;
++	bool compiling_classic_script;
+ 	size_t allocated;
+ 	bool closed;
+ };
+@@ -1357,6 +1358,7 @@
+ duk_bool_t dukky_check_timeout(void *udata)
+ {
+ #define JS_EXEC_TIMEOUT_MS 500
++#define JS_CLASSIC_COMPILE_TIMEOUT_MS 30000
+ 	jsheap *heap = (jsheap *) udata;
+ 	uint64_t now;
+ 
+@@ -1366,7 +1368,8 @@
+ 	 * so only test for execution timeout if we've recorded a
+ 	 * start time.
+ 	 */
+-	return heap->budget_depth != 0 && now - heap->exec_start_time >= JS_EXEC_TIMEOUT_MS;
++	return heap && heap->budget_depth != 0 && now - heap->exec_start_time >=
++			(heap->compiling_classic_script ? JS_CLASSIC_COMPILE_TIMEOUT_MS : JS_EXEC_TIMEOUT_MS);
+ }
+ 
+ static void dukky_dump_error(duk_context *ctx)
+@@ -1468,16 +1471,26 @@
+ 	NSLOG(dukky, DEEPDEBUG, "Running %"PRIsizet" bytes from %s", txtlen, name);
+ 	/* NSLOG(dukky, DEEPDEBUG, "\n%s\n", txt); */
+ 
++	/* A parser may process several MiB before the first instruction runs.
++	 * Nested evaluation still uses its caller's original deadline. */
+ 	jsheap *heap = dukky_begin_budget(CTX);
++	bool top_level = heap->budget_depth == 1;
++	if (txtlen > 16u * 1024u * 1024u) {
++		thread->compile_errors++;
++		goto out;
++	}
++	if (top_level) heap->compiling_classic_script = true;
+ 	if (name != NULL) {
+ 		duk_push_string(CTX, name);
+ 	} else {
+ 		duk_push_string(CTX, "?unknown source?");
+ 	}
+-	if (duk_pcompile_lstring_filename(CTX,
+-					  0 /* Script, with global declaration bindings */,
+-					  (const char *)txt,
+-					  txtlen) != 0) {
++	int result = duk_pcompile_lstring_filename(CTX, 0, (const char *)txt, txtlen);
++	if (top_level) {
++		heap->compiling_classic_script = false;
++		(void)nsu_getmonotonic_ms(&heap->exec_start_time);
++	}
++	if (result != DUK_EXEC_SUCCESS) {
+ 		thread->compile_errors++;
+ 		NSLOG(dukky, DEBUG, "Failed to compile JavaScript input");
+ 		goto handle_error;
+--- a/content/handlers/javascript/duktape/duktape.c
++++ b/content/handlers/javascript/duktape/duktape.c
+@@ -86782,6 +86782,12 @@
+ 	                              */
+ 	duk_bool_t got_lineterm = 0; /* got lineterm preceding non-whitespace, non-lineterm token */
+ 
++	/* Tokenization and bytecode generation run before the bytecode
++	 * dispatcher's interrupt check. Use the same realm deadline here. */
++	if ((lex_ctx->token_count & 4095) == 0 &&
++	    dukky_check_timeout(lex_ctx->thr->heap->heap_udata)) {
++		DUK_ERROR_RANGE(lex_ctx->thr, "script compilation timed out");
++	}
+ 	if (++lex_ctx->token_count >= lex_ctx->token_limit) {
+ 		goto fail_token_limit;
+ 	}

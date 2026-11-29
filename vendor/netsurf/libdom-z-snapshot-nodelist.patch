@@ -1,0 +1,74 @@
+--- a/include/dom/core/nodelist.h
++++ b/include/dom/core/nodelist.h
+@@ -15,4 +15,7 @@
+ typedef struct dom_nodelist dom_nodelist;
+ 
++/** Transfer an owned array of referenced nodes into a static result list on success. */
++dom_exception dom_nodelist_snapshot(struct dom_node **nodes, uint32_t count, dom_nodelist **out);
++
+ void dom_nodelist_ref(struct dom_nodelist *list);
+ void dom_nodelist_unref(struct dom_nodelist *list);
+--- a/src/core/nodelist.h
++++ b/src/core/nodelist.h
+@@ -25,5 +25,6 @@
+ 	DOM_NODELIST_BY_NAMESPACE,
+ 	DOM_NODELIST_BY_NAME_CASELESS,
+-	DOM_NODELIST_BY_NAMESPACE_CASELESS
++	DOM_NODELIST_BY_NAMESPACE_CASELESS,
++	DOM_NODELIST_SNAPSHOT
+ } nodelist_type;
+ 
+--- a/src/core/nodelist.c
++++ b/src/core/nodelist.c
+@@ -33,4 +33,5 @@
+ 
+ 	union {
++		struct { dom_node **items; uint32_t count; } snapshot;
+ 		struct {
+ 			dom_string *name;
+@@ -136,4 +137,16 @@
+  * \param list  The list to claim a reference on
+  */
++dom_exception dom_nodelist_snapshot(dom_node **nodes, uint32_t count, dom_nodelist **out)
++{
++    dom_nodelist *list = calloc(1, sizeof(*list));
++    if (list == NULL) return DOM_NO_MEM_ERR;
++    list->type = DOM_NODELIST_SNAPSHOT;
++    list->data.snapshot.items = nodes;
++    list->data.snapshot.count = count;
++    list->refcnt = 1;
++    *out = list;
++    return DOM_NO_ERR;
++}
++
+ void dom_nodelist_ref(dom_nodelist *list)
+ {
+@@ -158,4 +171,10 @@
+ 		dom_node_internal *owner = (dom_node_internal *) list->owner;
+ 		switch (list->type) {
++        case DOM_NODELIST_SNAPSHOT:
++            for (uint32_t i = 0; i < list->data.snapshot.count; ++i)
++                dom_node_unref(list->data.snapshot.items[i]);
++            free(list->data.snapshot.items);
++            free(list);
++            return; /* Snapshots are independent of the document's live list registry. */
+ 		case DOM_NODELIST_CHILDREN:
+ 			/* Nothing to do */
+@@ -199,4 +218,8 @@
+ dom_exception dom_nodelist_get_length(dom_nodelist *list, uint32_t *length)
+ {
++    if (list->type == DOM_NODELIST_SNAPSHOT) {
++        *length = list->data.snapshot.count;
++        return DOM_NO_ERR;
++    }
+ 	dom_node_internal *cur = list->root->first_child;
+ 	uint32_t len = 0;
+@@ -306,4 +329,8 @@
+ 		uint32_t index, dom_node **node)
+ {
++    if (list->type == DOM_NODELIST_SNAPSHOT) {
++        *node = index < list->data.snapshot.count ? dom_node_ref(list->data.snapshot.items[index]) : NULL;
++        return DOM_NO_ERR;
++    }
+ 	dom_node_internal *cur = list->root->first_child;
+ 	uint32_t count = 0;

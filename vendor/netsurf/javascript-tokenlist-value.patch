@@ -1,0 +1,24 @@
+--- a/content/handlers/javascript/duktape/DOMSettableTokenList.bnd
++++ b/content/handlers/javascript/duktape/DOMSettableTokenList.bnd
+@@ -21,7 +21,11 @@
+ 	exc = dom_tokenlist_get_value(priv->parent.tokens, &value);
+ 	if (exc != DOM_NO_ERR) return 0; /* coerced to undefined */
+ 
+-	duk_push_lstring(ctx, dom_string_data(value), dom_string_length(value));
++	/* A missing associated attribute serializes to the empty string. */
++	if (value == NULL)
++		duk_push_string(ctx, "");
++	else
++		dukky_push_dom_string(ctx, value);
+ 	dom_string_unref(value);
+ 
+ 	return 1;
+@@ -32,7 +36,7 @@
+ 	dom_exception exc;
+ 	dom_string *value;
+     duk_size_t slen;
+-    const char *s = duk_require_lstring(ctx, 0, &slen);
++    const char *s = dukky_utf8_argument(ctx, 0, &slen);
+ 
+     exc = dom_string_create_interned((const uint8_t *)s, slen, &value);
+     if (exc != DOM_NO_ERR) return 0;

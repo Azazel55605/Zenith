@@ -1,0 +1,162 @@
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -575,6 +575,62 @@
+ 
+ /* Intrinsic raster dimensions are CSS pixels. Keep the tile size,
+  * clip and percentage origin in the same output pixels as the position. */
++/* Paint the solid decoration as a single shape. Fragmented inline boxes only
++ * have rounded corners on exposed ends. Replaced images and descendant
++ * overflow require clipping in their own paint paths. */
++static bool html_rounded_decoration(const struct redraw_context *ctx, const css_unit_ctx *units,
++		struct box *box, const struct rect *b, float scale, bool first, bool last,
++		bool background, colour *current_background)
++{
++	if (!ctx->plot->rounded_box || !box->style || !box->parent || box->background ||
++			b->x0 >= b->x1 || b->y0 >= b->y1 || html_redraw_printing)
++		return false;
++	struct plot_rounded_box shape = {0};
++	float width = (float)b->x1 - b->x0, height = (float)b->y1 - b->y0;
++	bool rounded = false;
++	for (unsigned i = 0; i < 4; i++) {
++		if ((i == 0 || i == 3) ? !first : !last) continue;
++		css_fixed x = 0, y = 0;
++		css_unit ux = CSS_UNIT_PX, uy = CSS_UNIT_PX;
++		css_computed_border_radius(box->style, i, &x, &ux, &y, &uy);
++		if (x <= 0 || y <= 0) continue;
++		shape.x[i] = ux == CSS_UNIT_PCT ? width * FIXTOFLT(x) / 100 :
++				FIXTOFLT(css_unit_len2device_px(box->style, units, x, ux)) * scale;
++		shape.y[i] = uy == CSS_UNIT_PCT ? height * FIXTOFLT(y) / 100 :
++				FIXTOFLT(css_unit_len2device_px(box->style, units, y, uy)) * scale;
++		rounded |= shape.x[i] > 0 && shape.y[i] > 0;
++	}
++	if (!rounded) return false;
++	float factor = 1;
++	for (unsigned i = 0; i < 4; i++) {
++		unsigned j = (i+1)%4;
++		float extent = i % 2 ? height : width;
++		float sum = i % 2 ? shape.y[i] + shape.y[j] : shape.x[i] + shape.x[j];
++		if (sum * factor > extent) factor = extent / sum;
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		shape.x[i] *= factor;
++		shape.y[i] *= factor;
++		if ((i == LEFT && !first) || (i == RIGHT && !last)) continue;
++		struct box_border *border = &box->border[i];
++		if (!border->width || border->style == CSS_BORDER_STYLE_NONE || border->style == CSS_BORDER_STYLE_HIDDEN)
++			continue;
++		if (border->style != CSS_BORDER_STYLE_SOLID) return false;
++		shape.width[i] = ns_border_paint_width(border->width, scale);
++		shape.border[i] = nscss_color_to_ns(border->c);
++	}
++	shape.fill = NS_TRANSPARENT;
++	if (background && ctx->background_images) {
++		css_color bg;
++		css_computed_background_color(box->style, &bg);
++		if (!nscss_color_is_transparent(bg)) {
++			shape.fill = nscss_color_to_ns(bg);
++			*current_background = shape.fill;
++		}
++	}
++	return ctx->plot->rounded_box(ctx, b, &shape) == NSERROR_OK;
++}
++
+ static int background_image_size(int intrinsic, const css_unit_ctx *units, float scale)
+ {
+ 	return (int)ceilf(intrinsic * (FIXTOFLT(units->device_dpi) / 96.0f) * scale);
+@@ -1471,12 +1527,20 @@
+ 	 * inlines */
+ 
+ 	bg_box = html_redraw_find_bg_box(box);
++	bool rounded = false;
++	if (box->type == BOX_BLOCK || box->type == BOX_INLINE_BLOCK || box->type == BOX_FLEX ||
++			box->type == BOX_INLINE_FLEX || (box->type == BOX_INLINE && !box->inline_end && box->gadget)) {
++		struct rect outer = {x-border_left, y-border_top,
++				x+padding_width+border_right, y+padding_height+border_bottom};
++		rounded = html_rounded_decoration(ctx, &html->unit_len_ctx, box, &outer, scale,
++				true, true, bg_box == box, &current_background_color);
++	}
+ 
+ 	/* bg_box == NULL implies that this box should not have
+ 	* its background rendered. Otherwise filter out linebreaks,
+ 	* optimize away non-differing inlines, only plot background
+ 	* for BOX_TEXT it's in an inline */
+-	if (bg_box && bg_box->type != BOX_BR &&
++	if (!rounded && bg_box && bg_box->type != BOX_BR &&
+ 			bg_box->type != BOX_TEXT &&
+ 			bg_box->type != BOX_INLINE_END &&
+ 			(bg_box->type != BOX_INLINE || bg_box->object ||
+@@ -1527,7 +1591,7 @@
+ 	}
+ 
+ 	/* borders for block level content and replaced inlines */
+-	if (box->style &&
++	if (!rounded && box->style &&
+ 	    box->type != BOX_TEXT &&
+ 	    box->type != BOX_INLINE_END &&
+ 	    (box->type != BOX_INLINE || box->object ||
+@@ -1594,7 +1658,9 @@
+ 			if ((ib->flags & NEW_LINE) && ib != box) {
+ 				/* inline element has wrapped, plot background
+ 				 * and borders */
+-				if (!html_redraw_inline_background(
++				rounded = html_rounded_decoration(ctx, &html->unit_len_ctx, box, &b, scale,
++						first, false, true, &current_background_color);
++				if (!rounded && !html_redraw_inline_background(
+ 						x, y, box, scale, &p, b,
+ 						first, false,
+ 						&current_background_color,
+@@ -1603,7 +1669,7 @@
+ 				/* restore previous graphics window */
+ 				if (ctx->plot->clip(ctx, &r) != NSERROR_OK)
+ 					return false;
+-				if (!html_redraw_inline_borders(box, b, &r,
++				if (!rounded && !html_redraw_inline_borders(box, b, &r,
+ 						scale, first, false, ctx))
+ 					return false;
+ 				/* reset coords */
+@@ -1629,14 +1695,16 @@
+ 		}
+ 		/* plot background and borders for last rectangle of
+ 		 * the inline */
+-		if (!html_redraw_inline_background(x, ib_y, box, scale, &p, b,
++		rounded = html_rounded_decoration(ctx, &html->unit_len_ctx, box, &b, scale,
++				first, true, true, &current_background_color);
++		if (!rounded && !html_redraw_inline_background(x, ib_y, box, scale, &p, b,
+ 				first, true, &current_background_color,
+ 				&html->unit_len_ctx, ctx))
+ 			return false;
+ 		/* restore previous graphics window */
+ 		if (ctx->plot->clip(ctx, &r) != NSERROR_OK)
+ 			return false;
+-		if (!html_redraw_inline_borders(box, b, &r, scale, first, true,
++		if (!rounded && !html_redraw_inline_borders(box, b, &r, scale, first, true,
+ 				ctx))
+ 			return false;
+ 
+--- a/include/netsurf/plotters.h
++++ b/include/netsurf/plotters.h
+@@ -32,6 +32,13 @@
+ struct bitmap;
+ struct rect;
+ struct plotter_table;
++
++/** Elliptical radii (clockwise from top left) and border sides (top first). */
++struct plot_rounded_box {
++	float x[4], y[4];
++	int width[4];
++	colour border[4], fill;
++};
+ 
+ typedef unsigned long bitmap_flags_t;
+ #define BITMAPF_NONE 0
+@@ -326,6 +333,10 @@
+ 	 *  than once. See desktop/knockout.c
+ 	 */
+ 	bool option_knockout;
++
++	/** Optional solid CSS background and border, within the current clip. */
++	nserror (*rounded_box)(const struct redraw_context *ctx, const struct rect *bounds,
++			const struct plot_rounded_box *shape);
+ };
+ 
+ #endif

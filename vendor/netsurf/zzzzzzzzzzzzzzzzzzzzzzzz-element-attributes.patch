@@ -1,0 +1,18 @@
+--- a/content/handlers/javascript/duktape/Element.bnd
++++ b/content/handlers/javascript/duktape/Element.bnd
+@@ -475,6 +475,15 @@
+ 	return 0;
+ %}
+ 
++method Element::hasAttributes()
++%{
++	bool present;
++	dom_exception error = dom_node_has_attributes(((node_private_t *)priv)->node, &present);
++	if (error != DOM_NO_ERR) return DUK_RET_ERROR;
++	duk_push_boolean(ctx, present);
++	return 1;
++%}
++
+ method Element::hasAttribute()
+ %{
+ 	dom_string *attr_name = NULL;

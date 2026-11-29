@@ -1,0 +1,158 @@
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -1538,6 +1538,14 @@
+ }
+ 
+ 
++static dom_string *html_edit_value(dom_node *node, bool multiline)
++{
++	dom_string *value = NULL;
++	if (multiline) dom_html_text_area_element_get_value((dom_html_text_area_element *)node, &value);
++	else dom_html_input_element_get_value((dom_html_input_element *)node, &value);
++	return value;
++}
++
+ /**
+  * Handle keypresses.
+  *
+@@ -1550,52 +1558,37 @@
+ 	html_content *html = (html_content *) c;
+ 	struct selection *sel = html->sel;
+ 
+-	/** \todo
+-	 * At the moment, the front end interface for keypress only gives
+-	 * us a UCS4 key value.  This doesn't doesn't have all the information
+-	 * we need to fill out the event properly.  We don't get to know about
+-	 * modifier keys, and things like CTRL+C are passed in as
+-	 * \ref NS_KEY_COPY_SELECTION, a magic value outside the valid Unicode
+-	 * range.
+-	 *
+-	 * We need to:
+-	 *
+-	 * 1. Update the front end interface so that both press and release
+-	 *    events reach the core.
+-	 * 2. Stop encoding the special keys like \ref NS_KEY_COPY_SELECTION as
+-	 *    magic values in the front ends, so we just get the events, e.g.:
+-	 *    1. Press ctrl
+-	 *    2. Press c
+-	 *    3. Release c
+-	 *    4. Release ctrl
+-	 * 3. Pass all the new info to the DOM KeyboardEvent events.
+-	 * 4. If there is a focused element, fire the event at that, instead of
+-	 *    `html->layout->node`.
+-	 * 5. Rebuild the \ref NS_KEY_COPY_SELECTION values from the info we
+-	 *    now get given, and use that for the code below this
+-	 *    \ref fire_dom_keyboard_event call.
+-	 * 6. Move the code after this \ref fire_dom_keyboard_event call into
+-	 *    the default action handler for DOM events.
+-	 *
+-	 * This will mean that if the JavaScript event listener does
+-	 * `event.preventDefault()` then we won't handle the event when
+-	 * we're not supposed to.
+-	 */
+-	if (html->layout != NULL && html->layout->node != NULL) {
+-		fire_dom_keyboard_event(corestring_dom_keydown,
+-				html->layout->node, true, true, key);
+-	}
+-
++	if (html->focus_type == HTML_FOCUS_CONTENT)
++		return content_keypress(html->focus_owner.content->object, key);
++
++	struct box *field = html->focus_type == HTML_FOCUS_TEXTAREA ? html->focus_owner.textarea : NULL;
++	dom_node *target = field && field->gadget ? field->gadget->node : html->layout ? html->layout->node : NULL;
++	if (target) {
++		dom_node_ref(target);
++		bool accepted = fire_dom_keyboard_event(corestring_dom_keydown, target, true, true, key);
++		dom_node_unref(target);
++		if (!accepted) return true;
++	}
++
++	/* A key listener can move focus or replace a control. Only edit the
++	 * control that received this physical key. */
++	if (field && (html->focus_type != HTML_FOCUS_TEXTAREA || html->focus_owner.textarea != field))
++		return true;
+ 	switch (html->focus_type) {
+-	case HTML_FOCUS_CONTENT:
+-		return content_keypress(html->focus_owner.content->object, key);
+-
+-	case HTML_FOCUS_TEXTAREA:
+-		if (box_textarea_keypress(html, html->focus_owner.textarea, key) == NSERROR_OK) {
+-			return true;
+-		} else {
+-			return false;
+-		}
++	case HTML_FOCUS_TEXTAREA: {
++		struct form_control *control = html->focus_owner.textarea->gadget;
++		bool multiline = control->type == GADGET_TEXTAREA;
++		dom_node *node = dom_node_ref(control->node);
++		dom_string *before = html_edit_value(node, multiline);
++		bool handled = box_textarea_keypress(html, html->focus_owner.textarea, key) == NSERROR_OK;
++		dom_string *after = html_edit_value(node, multiline);
++		if (after && (!before || !dom_string_isequal(before, after)))
++			fire_generic_dom_event(corestring_dom_input, node, true, false);
++		dom_string_unref(before);
++		dom_string_unref(after);
++		dom_node_unref(node);
++		return handled;
++	}
+ 
+ 	default:
+ 		/* Deal with it below */
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -120,7 +120,8 @@
+ 	exc = dom_event_create(&evt);
+ 	if (exc != DOM_NO_ERR) return false;
+ 	exc = dom_event_init(evt, type, bubbles, cancelable);
+-	if (dom_string_isequal(type, corestring_dom_click)) dom_event_set_composed(evt, true);
++	if (dom_string_isequal(type, corestring_dom_click) || dom_string_isequal(type, corestring_dom_input))
++		dom_event_set_composed(evt, true);
+ 	if (exc != DOM_NO_ERR) {
+ 		dom_event_unref(evt);
+ 		return false;
+@@ -144,6 +145,20 @@
+ 
+ 	if (is_special) {
+ 		switch (key) {
++		case NS_KEY_NL:
++		case NS_KEY_CR:
++			dom_key = dom_string_ref(corestring_dom_Enter);
++			break;
++		case NS_KEY_DELETE_LEFT:
++			dom_key = dom_string_ref(corestring_dom_Backspace);
++			break;
++		case NS_KEY_DELETE_RIGHT:
++			dom_key = dom_string_ref(corestring_dom_Delete);
++			break;
++		case NS_KEY_TAB:
++		case NS_KEY_SHIFT_TAB:
++			dom_key = dom_string_ref(corestring_dom_Tab);
++			break;
+ 		case NS_KEY_ESCAPE:
+ 			dom_key = dom_string_ref(corestring_dom_Escape);
+ 			break;
+@@ -165,9 +180,11 @@
+ 		case NS_KEY_PAGE_DOWN:
+ 			dom_key = dom_string_ref(corestring_dom_PageDown);
+ 			break;
++		case NS_KEY_LINE_START:
+ 		case NS_KEY_TEXT_START:
+ 			dom_key = dom_string_ref(corestring_dom_Home);
+ 			break;
++		case NS_KEY_LINE_END:
+ 		case NS_KEY_TEXT_END:
+ 			dom_key = dom_string_ref(corestring_dom_End);
+ 			break;
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -192,6 +192,10 @@
+ CORESTRING_DOM_STRING(align);
+ CORESTRING_DOM_STRING(alt);
+ CORESTRING_DOM_STRING(area);
++CORESTRING_DOM_STRING(Backspace);
++CORESTRING_DOM_STRING(Delete);
++CORESTRING_DOM_STRING(Enter);
++CORESTRING_DOM_STRING(Tab);
+ CORESTRING_DOM_STRING(ArrowDown);
+ CORESTRING_DOM_STRING(ArrowLeft);
+ CORESTRING_DOM_STRING(ArrowRight);

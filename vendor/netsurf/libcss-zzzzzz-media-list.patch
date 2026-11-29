@@ -1,0 +1,87 @@
+--- a/src/parse/mq.c
++++ b/src/parse/mq.c
+@@ -885,6 +885,7 @@
+ 	consumeWhitespace(vector, ctx);
+ 
+ 	token = parserutils_vector_peek(vector, *ctx);
++	if (token == NULL || tokenIsChar(token, ',')) return CSS_INVALID;
+ 	if (tokenIsChar(token, '(')) {
+ 		is_condition = true;
+ 	} else if (token->type == CSS_TOKEN_IDENT &&
+@@ -953,8 +954,9 @@
+ 
+ 	consumeWhitespace(vector, ctx);
+ 
+-	token = parserutils_vector_iterate(vector, ctx);
+-	if (token != NULL) {
++	token = parserutils_vector_peek(vector, *ctx);
++	if (token != NULL && !tokenIsChar(token, ',')) {
++		parserutils_vector_iterate(vector, ctx);
+ 		if (token->type != CSS_TOKEN_IDENT ||
+ 				lwc_string_caseless_isequal(token->idata,
+ 					strings[AND], &match) != lwc_error_ok ||
+@@ -1016,42 +1018,37 @@
+ 
+ 	/* <media-query-list> = <media-query> [ COMMA <media-query> ]* */
+ 
+-	/* if {[(, push }]) to stack
+-	 * if func, push ) to stack
+-	 * on error, scan forward until stack is empty (or EOF), popping matching tokens off stack
+-	 * if stack is empty, the next input token must be comma or EOF
+-	 * if comma, consume, and start again from the next input token
+-	 */
+-
+-	token = parserutils_vector_peek(vector, *ctx);
+-	while (token != NULL) {
++	/* Split at top-level commas. A syntax error in one item invalidates
++	 * that item alone. A comma inside a function is part of its value. */
++	for (;;) {
++		int32_t end = *ctx;
++		unsigned depth = 0;
++		while ((token = parserutils_vector_peek(vector, end)) != NULL) {
++			if (depth == 0 && tokenIsChar(token, ',')) break;
++			if (token->type == CSS_TOKEN_FUNCTION || tokenIsChar(token, '(') ||
++			    tokenIsChar(token, '[') || tokenIsChar(token, '{')) depth++;
++			else if (depth && (tokenIsChar(token, ')') || tokenIsChar(token, ']') ||
++			                   tokenIsChar(token, '}'))) depth--;
++			end++;
++		}
++
+ 		css_mq_query *query = NULL;
+-
+ 		error = mq_parse_media_query(strings, vector, ctx, &query);
+-		if (error == CSS_INVALID) {
++		consumeWhitespace(vector, ctx);
++		if (error == CSS_INVALID || (error == CSS_OK && *ctx != end)) {
++			css__mq_query_destroy(query);
+ 			error = css__mq_parse__create_not_all(&query);
+ 		}
+-
+ 		if (error != CSS_OK) {
+ 			css__mq_query_destroy(result);
+ 			return error;
+ 		}
+ 
+-		if (result == NULL) {
+-			result = last = query;
+-		} else {
+-			assert(last != NULL);
+-			last->next = query;
+-			last = query;
+-		}
+-
+-		consumeWhitespace(vector, ctx);
+-
+-		token = parserutils_vector_iterate(vector, ctx);
+-		if (token != NULL && tokenIsChar(token, ',') == false) {
+-			/* Give up */
+-			break;
+-		}
++		if (last) last->next = query;
++		else result = query;
++		last = query;
++		*ctx = end;
++		if (!parserutils_vector_iterate(vector, ctx)) break;
+ 	}
+ 
+ 	*media = result;

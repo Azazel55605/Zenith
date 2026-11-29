@@ -1,0 +1,110 @@
+--- a/include/dom/html/html_element.h
++++ b/include/dom/html/html_element.h
+@@ -12,6 +12,9 @@
+ #include <dom/html/html_elements.h>
+ 
+ typedef struct dom_html_element dom_html_element;
++
++dom_exception dom_html_element_get_nonce(dom_html_element *element, dom_string **value);
++dom_exception dom_html_element_set_nonce(dom_html_element *element, dom_string *value);
+ 
+ typedef struct dom_html_element_vtable {
+ 	struct dom_element_vtable base;
+--- a/src/core/attr.c
++++ b/src/core/attr.c
+@@ -12,6 +12,7 @@
+ #include <string.h>
+ 
+ #include <dom/core/attr.h>
++#include <dom/html/html_element.h>
+ #include <dom/core/document.h>
+ #include <dom/core/node.h>
+ #include <dom/core/string.h>
+@@ -33,6 +34,7 @@
+ 
+ 	struct dom_type_info *schema_type_info;	/**< Type information */
+ 
++	dom_string *nonce; /* Hidden value of the nonce content attribute. */
+ 	dom_attr_type type;	/**< The type of this attribute */
+ 	
+ 	union {
+@@ -139,6 +141,7 @@
+ 		return err;
+ 	}
+ 
++	a->nonce = NULL;
+ 	a->specified = specified;
+ 	a->schema_type_info = NULL;
+ 	a->is_id = false;
+@@ -164,6 +167,7 @@
+ 		/** \todo destroy schema type info */
+ 	}
+ 
++	if (attr->nonce) dom_string_unref(attr->nonce);
+ 	_dom_node_finalise(&attr->base);
+ }
+ 
+@@ -557,7 +561,10 @@
+ 	if (err != DOM_NO_ERR)
+ 		return err;
+ 	
+-	err = dom_element_parse_attribute(a->parent, name, value, &parsed);
++	bool nonce = a->namespace == NULL && dom_string_byte_length(name) == 5 &&
++			memcmp(dom_string_data(name), "nonce", 5) == 0;
++	if (nonce) err = dom_string_create(NULL, 0, &parsed);
++	else err = dom_element_parse_attribute(a->parent, name, value, &parsed);
+ 	dom_string_unref(name);
+ 	if (err != DOM_NO_ERR) {
+ 		return err;
+@@ -569,6 +576,12 @@
+ 	if (err != DOM_NO_ERR)
+ 		return err;
+ 	
++	if (nonce) {
++		dom_string *replacement = dom_string_ref(value);
++		if (attr->nonce) dom_string_unref(attr->nonce);
++		attr->nonce = replacement;
++	}
++
+ 	/* Destroy children of this node */
+ 	for (c = a->first_child; c != NULL; c = d) {
+ 		d = c->next;
+@@ -786,6 +799,7 @@
+ 		return err;
+ 	}
+ 	
++	a->nonce = old->nonce ? dom_string_ref(old->nonce) : NULL;
+ 	a->specified = old->specified;
+ 
+ 	/* TODO: deal with dom_type_info, it get no definition ! */
+@@ -839,3 +853,30 @@
+ 	return a->read_only;
+ }
+ 
++
++/* Get the element's private cryptographic nonce. The caller owns the reference. */
++dom_exception dom_html_element_get_nonce(struct dom_html_element *element, dom_string **value)
++{
++	dom_string *name;
++	dom_attr *attribute = NULL;
++	*value = NULL;
++	dom_exception err = dom_string_create_interned((const uint8_t *)"nonce", 5, &name);
++	if (err != DOM_NO_ERR) return err;
++	err = dom_element_get_attribute_node(element, name, &attribute);
++	dom_string_unref(name);
++	if (err == DOM_NO_ERR && attribute) {
++		if (attribute->nonce) *value = dom_string_ref(attribute->nonce);
++		dom_node_unref(attribute);
++	}
++	return err;
++}
++
++dom_exception dom_html_element_set_nonce(struct dom_html_element *element, dom_string *value)
++{
++	dom_string *name;
++	dom_exception err = dom_string_create_interned((const uint8_t *)"nonce", 5, &name);
++	if (err != DOM_NO_ERR) return err;
++	err = dom_element_set_attribute(element, name, value);
++	dom_string_unref(name);
++	return err;
++}

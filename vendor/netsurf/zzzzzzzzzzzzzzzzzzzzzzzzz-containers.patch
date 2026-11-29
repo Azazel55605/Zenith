@@ -1,0 +1,197 @@
+--- a/content/handlers/css/select.h
++++ b/content/handlers/css/select.h
+@@ -38,12 +38,16 @@
+ {
+ 	css_select_ctx *ctx;
+ 	struct cssom_node **cssom_cache;
++	struct html_content *html;
+ 	bool quirks;
+ 	struct nsurl *base_url;
+ 	lwc_string *universal;
+ 	const css_computed_style *root_style;
+ 	const css_computed_style *parent_style;
+ } nscss_select_ctx;
++
++bool nscss_container_size(void *pw, void *node, lwc_string *name, unsigned axes,
++		css_fixed *width, css_fixed *height, bool *vertical);
+ 
+ css_stylesheet *nscss_create_inline_style(const uint8_t *data, size_t len,
+ 		const char *charset, const char *url, bool allow_quirks);
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -133,6 +133,7 @@
+ 	ua_default_for_property,
+ 	set_libcss_node_data,
+ 	get_libcss_node_data,
++	nscss_container_size,
+ };
+ 
+ /**
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -122,6 +122,8 @@
+ 	box->styles = styles;
+ 	box->style = style;
+ 	box->x = box->y = 0;
++	box->query_axes = 0;
++	box->query_width = box->query_height = -1;
+ 	box->width = UNKNOWN_WIDTH;
+ 	box->height = 0;
+ 	box->descendant_x0 = box->descendant_y0 = 0;
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -131,6 +131,7 @@
+ 	/** Whether an initial layout has been done */
+ 	bool had_initial_layout;
+ 	bool rebuilding_boxes;
++	bool uses_container_sizes;
+ 	bool dom_modified; /**< Presentation needs new boxes for a scripted mutation. */
+ 	struct form_control *unowned_controls;
+ 	struct content_html_object *old_objects;
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -298,6 +298,10 @@
+ 	 */
+ 	int height;
+ 
++	/* Content dimensions used when selecting styles for descendants. */
++	int query_width, query_height;
++	unsigned query_axes;
++
+ 	/* These four variables determine the maximum extent of a box's
+ 	 * descendants. They are relative to the x,y coordinates of the box.
+ 	 *
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -27,6 +27,7 @@
+ 
+ #include <string.h>
+ #include <dom/dom.h>
++#include <libcss/grid.h>
+ 
+ #include "utils/errors.h"
+ #include "utils/nsoption.h"
+@@ -295,6 +296,7 @@
+ 	}
+ 
+ 	/* Populate selection context */
++	ctx.html = c;
+ 	ctx.cssom_cache = cache;
+ 	ctx.ctx = html_css_for_node(c, n);
+ 	if (!ctx.ctx) ctx.ctx = document_ctx;
+@@ -569,7 +571,7 @@
+ 	dom_string *title0, *s;
+ 	lwc_string *id = NULL;
+ 	enum css_display_e css_display;
+-	struct box *box = NULL, *old_box;
++	struct box *box = NULL, *old_box, *previous = NULL;
+ 	css_select_results *styles = NULL;
+ 	lwc_string *bgimage_uri;
+ 	dom_exception err;
+@@ -579,7 +581,7 @@
+ 	assert(ctx->n != NULL);
+ 
+ 	if (ctx->synchronous) {
+-		struct box *previous = box_binding_for_node(ctx->n);
++		previous = box_binding_for_node(ctx->n);
+ 		if (previous != NULL) {
+ 			struct previous_binding *binding = talloc(ctx->bctx, struct previous_binding);
+ 			void *old;
+@@ -663,6 +665,8 @@
+ 	if (box == NULL)
+ 		return false;
+ 
++	box->query_width = previous ? previous->query_width : -1;
++	box->query_height = previous ? previous->query_height : -1;
+ 	if (primary_summary) box->flags |= DETAILS_PRIMARY_SUMMARY;
+ 
+ 	/* If this is the root box, add it to the context */
+@@ -1612,6 +1616,38 @@
+ }
+ 
+ 
++/* Select the nearest eligible flat-tree ancestor, even through a boxless
++ * element. A new container's dimensions become available after layout. */
++bool nscss_container_size(void *pw, void *node, lwc_string *name, unsigned axes,
++		css_fixed *width, css_fixed *height, bool *vertical)
++{
++	nscss_select_ctx *selection = pw;
++	dom_node *parent = NULL;
++	if (!selection->html || dom_flat_parent(node, &parent) != DOM_NO_ERR) return false;
++	while (parent) {
++		struct box *box = box_for_node(parent);
++		unsigned physical = axes;
++		if (box && box->style && css_size_container(box->style, name, &physical, vertical)) {
++			axes = physical;
++			dom_node_unref(parent);
++			selection->html->uses_container_sizes = true;
++			box->query_axes |= axes;
++			if (((axes & 1) && box->query_width < 0) ||
++			    ((axes & 2) && box->query_height < 0)) return false;
++			css_fixed dpi = selection->html->unit_len_ctx.device_dpi;
++			*width = css_unit_device2css_px(INTTOFIX(box->query_width < 0 ? 0 : box->query_width), dpi);
++			*height = css_unit_device2css_px(INTTOFIX(box->query_height < 0 ? 0 : box->query_height), dpi);
++			return true;
++		}
++		dom_node *next = NULL;
++		dom_exception err = dom_flat_parent(parent, &next);
++		dom_node_unref(parent);
++		if (err != DOM_NO_ERR) return false;
++		parent = next;
++	}
++	return false;
++}
++
+ struct box *box_for_node(dom_node *n)
+ {
+ 	struct box *box = box_binding_for_node(n);
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -1154,6 +1154,32 @@
+                 js_fire_event(html->jsthread, "resize", html->document, NULL);
+ }
+ 
++/* Refresh content-box measurements after layout. Selecting styles uses the
++ * previous pass so descendants never observe half-laid-out ancestors. */
++static bool record_container_sizes(struct box *root)
++{
++	bool changed = false;
++	for (struct box *b = root; b; ) {
++		if (b->query_axes) {
++			if ((b->query_axes & 1) && b->width != UNKNOWN_WIDTH && b->width >= 0 &&
++			    b->width != b->query_width) {
++				b->query_width = b->width;
++				changed = true;
++			}
++			if ((b->query_axes & 2) && b->height >= 0 && b->height != b->query_height) {
++				b->query_height = b->height;
++				changed = true;
++			}
++		}
++		if (b->children) b = b->children;
++		else {
++			while (b != root && !b->next) b = b->parent;
++			b = b == root ? NULL : b->next;
++		}
++	}
++	return changed;
++}
++
+ static void html_reformat(struct content *c, int width, int height)
+ {
+ 	html_content *htmlc = (html_content *) c;
+@@ -1201,6 +1227,14 @@
+ 	htmlc->unit_len_ctx.root_style = htmlc->layout->style;
+ 
+ 	layout_document(htmlc, width, height);
++	/* Each pass settles another level of nested size queries. Limit work
++	 * per reformat when an author constructs cyclic intrinsic sizes. */
++	for (unsigned i = 0; htmlc->uses_container_sizes && i < 8; i++) {
++		if (!record_container_sizes(htmlc->layout) || !box_restyle(htmlc)) break;
++		restyled = true;
++		htmlc->unit_len_ctx.root_style = htmlc->layout->style;
++		layout_document(htmlc, width, height);
++	}
+ 	if (restyled && htmlc->bw) browser_window_create_iframes(htmlc->bw);
+ 	layout = htmlc->layout;
+ 

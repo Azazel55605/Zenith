@@ -15,7 +15,7 @@ unsigned zenith_web_attempts(void) { return attempts; }
 
 long zenith_web_connect(const char *host, unsigned port, bool tls)
 {
-    struct web_request req = {.operation = 11, .flags = tls, .input = (unsigned long)host,
+    struct web_request req = {.operation = 12, .flags = tls, .input = (unsigned long)host,
                               .input_length = strlen(host), .value = port};
     if (attempts < UINT_MAX)
         attempts++;

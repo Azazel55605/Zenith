@@ -1,0 +1,135 @@
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -311,13 +311,13 @@
+ }
+ 
+ 
+-static void html_get_dimensions(html_content *htmlc)
++void html_get_dimensions(html_content *htmlc)
+ {
+ 	css_fixed device_dpi = nscss_screen_dpi;
+ 	unsigned f_size;
+ 	unsigned f_min;
+-	unsigned w;
+-	unsigned h;
++	unsigned w = 0;
++	unsigned h = 0;
+ 	union content_msg_data msg_data = {
+ 		.getdims = {
+ 			.viewport_width = &w,
+@@ -1129,6 +1129,13 @@
+  * Reformat a CONTENT_HTML to a new width.
+  */
+ 
++static void html_dispatch_viewport_resize(void *pw)
++{
++        html_content *html = pw;
++        if (html->jsthread && html->enable_scripting && !html->aborted)
++                js_fire_event(html->jsthread, "resize", html->document, NULL);
++}
++
+ static void html_reformat(struct content *c, int width, int height)
+ {
+ 	html_content *htmlc = (html_content *) c;
+@@ -1197,7 +1204,11 @@
+ 	content_textsearch_reformat(c);
+ 
+ 	htmlc->reflowing = false;
+-	htmlc->had_initial_layout = true;
++	if (htmlc->had_initial_layout && htmlc->jsthread &&
++            (old_media.width != htmlc->media.width || old_media.height != htmlc->media.height)) {
++                guit->misc->schedule(0, html_dispatch_viewport_resize, htmlc);
++        }
++        htmlc->had_initial_layout = true;
+ 
+ 	/* calculate next reflow time at three times what it took to reflow */
+ 	nsu_getmonotonic_ms(&ms_after);
+@@ -1316,6 +1327,7 @@
+ 	NSLOG(netsurf, INFO, "content %p", c);
+ 
+ 	/* If we're still converting a layout, cancel it */
++	guit->misc->schedule(-1, html_dispatch_viewport_resize, html);
+ 	guit->misc->schedule(-1, html_apply_dom_changes, html);
+ 	if (html->box_conversion_context != NULL) {
+ 		if (cancel_dom_to_box(html->box_conversion_context) != NSERROR_OK) {
+@@ -1473,6 +1485,7 @@
+ 	html_content *htmlc = (html_content *) c;
+ 	nserror ret = NSERROR_OK;
+ 
++	guit->misc->schedule(-1, html_dispatch_viewport_resize, htmlc);
+ 	guit->misc->schedule(-1, html_apply_dom_changes, htmlc);
+ 	selection_clear(htmlc->sel, false);
+ 
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -254,6 +254,7 @@
+  *
+  * \param htmlc Content to convert
+  */
++void html_get_dimensions(html_content *htmlc);
+ void html_finish_conversion(html_content *htmlc);
+ 
+ 
+--- a/content/handlers/javascript/duktape/Window.bnd
++++ b/content/handlers/javascript/duktape/Window.bnd
+@@ -40,6 +40,22 @@
+ 	nsu_getmonotonic_ms(&current);
+ 	duk_push_number(ctx, current >= origin ? (double)current - origin : 0);
+ 	return 1;
++}
++
++static duk_ret_t window_media_matches(duk_context *ctx)
++{
++        window_private_t *window = page_fetch_window(ctx);
++        if (!window || window->closed_down) return DUK_RET_TYPE_ERROR;
++        duk_size_t length;
++        const uint8_t *text = (const uint8_t *)dukky_utf8_argument(ctx, 0, &length);
++        html_content *html = window->htmlc;
++        if (!html->unit_len_ctx.device_dpi) html_get_dimensions(html);
++        bool matches;
++        css_error error = css_media_query_matches(html->select_ctx, text, length,
++                        &html->unit_len_ctx, &html->media, &matches);
++        if (error == CSS_NOMEM) return DUK_RET_ERROR;
++        duk_push_boolean(ctx, error == CSS_OK && matches);
++        return 1;
+ }
+ 
+ static duk_ret_t window_image_constructor(duk_context *ctx)
+@@ -112,7 +128,9 @@
+ 	duk_put_prop_string(ctx, -2, "timing");
+ 	duk_put_prop_string(ctx, 0, "performance");
+ 
+-	duk_push_c_function(ctx, window_image_constructor, DUK_VARARGS);
++	duk_push_c_function(ctx, window_media_matches, 1);
++        duk_put_prop_string(ctx, 0, "__nebulaMediaMatches");
++        duk_push_c_function(ctx, window_image_constructor, DUK_VARARGS);
+ 	duk_get_global_string(ctx, PROTO_MAGIC);
+ 	duk_get_prop_string(ctx, -1, PROTO_NAME(HTMLIMAGEELEMENT));
+ 	duk_remove(ctx, -2);
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -2161,7 +2161,23 @@
+ 		/* Swallow non-Window-targetted events quietly */
+ 		return true;
+ 
+-	if (strcmp(type, "load") != 0)
++	if (strcmp(type, "resize") == 0) {
++                dom_string *name;
++                if (dom_string_create((const uint8_t *)"resize", 6, &name) != DOM_NO_ERR) return false;
++                if (dom_event_create(&evt) == DOM_NO_ERR) {
++                        if (dom_event_init(evt, name, false, false) == DOM_NO_ERR) {
++                                bool success;
++                                dukky_enter_thread(thread);
++                                dom_event_target_dispatch_event(thread->window_target, evt, &success);
++                                js_event_cleanup(thread, evt);
++                                dukky_leave_thread(thread);
++                        }
++                        dom_event_unref(evt);
++                }
++                dom_string_unref(name);
++                return true;
++        }
++        if (strcmp(type, "load") != 0)
+ 		/* Swallow non-load events quietly */
+ 		return true;
+ 

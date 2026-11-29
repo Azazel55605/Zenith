@@ -1,0 +1,32 @@
+--- a/content/handlers/javascript/duktape/duk_custom.h
++++ b/content/handlers/javascript/duktape/duk_custom.h
+@@ -37,7 +37,17 @@
+ #undef DUK_USE_NATIVE_CALL_RECLIMIT
+ #define DUK_USE_NATIVE_CALL_RECLIMIT 48
+ #undef DUK_USE_COMPILER_RECLIMIT
+-#define DUK_USE_COMPILER_RECLIMIT 128
++/* The signed browser requests 512 KiB of guard-separated, NX stack through
++ * PT_GNU_STACK. Independently stop recursion with headroom for exceptions.
++ * Hosted frontend fixtures run the same core on their host thread stack. */
++#define DUK_USE_COMPILER_RECLIMIT 512
++#include <stdint.h>
++static inline int zenith_js_stack_low(void) {
++	uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
++	const uintptr_t top = 0x7fff0000;
++	return sp <= top && sp >= top - 524288 && sp - (top - 524288) < 32768;
++}
++#define DUK_USE_NATIVE_STACK_CHECK() zenith_js_stack_low()
+ #undef DUK_USE_REGEXP_COMPILER_RECLIMIT
+ #define DUK_USE_REGEXP_COMPILER_RECLIMIT 128
+ #undef DUK_USE_REGEXP_EXECUTOR_RECLIMIT
+--- a/content/handlers/javascript/duktape/duktape.c
++++ b/content/handlers/javascript/duktape/duktape.c
+@@ -69482,7 +69482,7 @@
+ DUK_LOCAL void duk__comp_recursion_increase(duk_compiler_ctx *comp_ctx) {
+ 	DUK_ASSERT(comp_ctx != NULL);
+ 	DUK_ASSERT(comp_ctx->recursion_depth >= 0);
+-	if (comp_ctx->recursion_depth >= comp_ctx->recursion_limit) {
++	if (comp_ctx->recursion_depth >= comp_ctx->recursion_limit || DUK_USE_NATIVE_STACK_CHECK()) {
+ 		DUK_ERROR_RANGE(comp_ctx->thr, DUK_STR_COMPILER_RECURSION_LIMIT);
+ 		DUK_WO_NORETURN(return;);
+ 	}

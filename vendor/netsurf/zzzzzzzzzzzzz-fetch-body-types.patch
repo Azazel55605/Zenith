@@ -1,0 +1,218 @@
+--- a/content/fetch.h
++++ b/content/fetch.h
+@@ -164,4 +164,17 @@
+  * \return NSERROR_OK and fetch_out updated else appropriate error code
+  */
++/* Extra metadata for a Fetch API request. The fields array and body bytes
++ * are borrowed only while the fetcher's setup callback runs. */
++struct fetch_page_request {
++	size_t body_size;
++	bool credentials;
++	const char *const *author_fields;
++};
++const struct fetch_page_request *fetch_setup_page_request(const struct fetch *f);
++nserror fetch_start_page(nsurl *url, nsurl *referer, fetch_callback callback,
++		    void *p, bool only_2xx, const char *post_urlenc,
++		    const struct fetch_multipart_data *post_multipart,
++		    bool verifiable, bool downgrade_tls,
++		    const char *headers[], const struct fetch_page_request *page, struct fetch **fetch_out);
+ nserror fetch_start(nsurl *url, nsurl *referer, fetch_callback callback,
+ 		    void *p, bool only_2xx, const char *post_urlenc,
+--- a/content/fetch.c
++++ b/content/fetch.c
+@@ -90,4 +90,5 @@
+ /** Information for a single fetch. */
+ struct fetch {
++	const struct fetch_page_request *page;
+ 	fetch_callback callback;/**< Callback function. */
+ 	nsurl *url;		/**< URL. */
+@@ -461,4 +462,26 @@
+ 	    struct fetch **fetch_out)
+ {
++	return fetch_start_page(url, referer, callback, p, only_2xx, post_urlenc, post_multipart,
++	                        verifiable, downgrade_tls, headers, NULL, fetch_out);
++}
++
++const struct fetch_page_request *fetch_setup_page_request(const struct fetch *f)
++{
++	return f->page;
++}
++
++nserror
++fetch_start_page(nsurl *url,
++	    nsurl *referer,
++	    fetch_callback callback,
++	    void *p,
++	    bool only_2xx,
++	    const char *post_urlenc,
++	    const struct fetch_multipart_data *post_multipart,
++	    bool verifiable,
++	    bool downgrade_tls,
++	    const char *headers[],
++	    const struct fetch_page_request *page, struct fetch **fetch_out)
++{
+ 	struct fetch *fetch;
+ 	lwc_string *scheme;
+@@ -494,4 +517,5 @@
+ 	}
+ 
++	fetch->page = page;
+ 	/* try and set up the fetch */
+ 	fetch->fetcher_handle = fetchers[fetch->fetcherd].ops.setup(fetch, url,
+@@ -499,4 +523,5 @@
+ 						post_urlenc, post_multipart,
+ 						headers);
++	fetch->page = NULL;
+ 	if (fetch->fetcher_handle == NULL) {
+ 
+--- a/content/handlers/javascript/duktape/polyfill.js
++++ b/content/handlers/javascript/duktape/polyfill.js
+@@ -267,5 +267,5 @@
+       var url=String(input), signal=init.signal, redirect=init.redirect || "follow";
+       if (init.integrity || (init.mode && init.mode!=="same-origin" && init.mode!=="cors") ||
+-          (init.credentials && init.credentials!=="omit" && init.credentials!=="same-origin") ||
++          (init.credentials && init.credentials!=="omit" && init.credentials!=="same-origin" && init.credentials!=="include") ||
+           (redirect!=="follow" && redirect!=="error"))
+         throw TypeError("Unsupported fetch policy");
+@@ -279,12 +279,18 @@
+           if (!h.has("content-type")) h.set("content-type","application/x-www-form-urlencoded;charset=UTF-8");
+         }
+-        if (typeof body!=="string" || !/^application\/x-www-form-urlencoded(?:\s*;\s*charset=utf-8)?$/i.test(h.get("content-type") || ""))
+-          throw TypeError("POST requires a URL-encoded form body");
+-      } else throw TypeError("Fetch supports GET and URL-encoded POST");
++        if (body==null) body="";
++        if (typeof body==="string") {
++          if (!h.has("content-type")) h.set("content-type","text/plain;charset=UTF-8");
++        } else if (body instanceof ArrayBuffer) body=new Uint8Array(body);
++        else if (ArrayBuffer.isView(body)) body=new Uint8Array(body.buffer,body.byteOffset,body.byteLength);
++        else throw TypeError("Unsupported POST body");
++      } else throw TypeError("Fetch supports GET and POST");
++      var fields=[];
+       h.forEach(function(v,k) {
+-        if(k!=="accept" && !(method==="POST" && k==="content-type"))
+-          throw TypeError("Unsupported request header");
++        if (k!=="accept") fields.push((k==="content-type" ? "Content-Type" : k)+": "+v);
+       });
+-      var id=binding[0](url,body,h.get("accept")===null?"*/*":h.get("accept"),redirect==="follow",init.mode!=="same-origin");
++      var permit=init.mode!=="same-origin" && init.credentials!=="include" && !fields.length;
++      var id=binding[0](url,body,h.get("accept")===null?"*/*":h.get("accept"),redirect==="follow",
++                        permit,init.credentials!=="omit",fields);
+       function cancel(){
+         if (!pending[id]) return;
+--- a/content/handlers/javascript/duktape/Window.bnd
++++ b/content/handlers/javascript/duktape/Window.bnd
+@@ -361,5 +361,5 @@
+ 	priv->request_sequence = 0;
+ 	duk_push_array(ctx);
+-	duk_push_c_function(ctx, page_fetch_begin, 5);
++	duk_push_c_function(ctx, page_fetch_begin, 7);
+ 	duk_put_prop_index(ctx, -2, 0);
+ 	duk_push_c_function(ctx, page_fetch_abort, 1);
+--- a/content/handlers/javascript/duktape/window_fetch.inc
++++ b/content/handlers/javascript/duktape/window_fetch.inc
+@@ -21,4 +21,7 @@
+ 	nsurl *url;
+ 	char *accept, *post, *origin;
++	size_t post_size;
++	bool credentials, body_dropped;
++	char *author_fields[33];
+ 	struct fetch_bytes body, headers, status_text, expose;
+ 	unsigned id, redirects;
+@@ -68,5 +71,5 @@
+ 	*slot = r->next;
+ 	--page_fetch_live;
+-	if (r->post) page_fetch_post_bytes -= strlen(r->post);
++	if (r->post) page_fetch_post_bytes -= r->post_size;
+ }
+ 
+@@ -78,4 +81,5 @@
+ 	free(r->headers.data);
+ 	free(r->status_text.data);
++	for (unsigned i = 0; r->author_fields[i]; i++) free(r->author_fields[i]);
+ 	free(r->accept);
+ 	free(r->post);
+@@ -146,6 +150,16 @@
+ {
+ 	const char *headers[] = {r->accept, r->cors ? (r->opaque_origin ? "Origin: null" : r->origin) : NULL, NULL};
+-	return fetch_start(r->url, content_get_url(&r->owner->htmlc->base), page_fetch_receive,
+-	                   r, false, r->post, NULL, false, false, headers, &r->transfer) == NSERROR_OK;
++	const char *fields[33];
++	size_t n = 0;
++	for (unsigned i = 0; r->author_fields[i]; i++) {
++		const char *f = r->author_fields[i];
++		if (r->body_dropped && (!strncasecmp(f, "Content-Type:", 13) || !strncasecmp(f, "Content-Encoding:", 17) ||
++				!strncasecmp(f, "Content-Language:", 17) || !strncasecmp(f, "Content-Location:", 17))) continue;
++		fields[n++] = f;
++	}
++	fields[n] = NULL;
++	struct fetch_page_request page = {r->post_size, r->credentials && !r->cors, fields};
++	return fetch_start_page(r->url, content_get_url(&r->owner->htmlc->base), page_fetch_receive,
++	                   r, false, r->post, NULL, false, false, headers, &page, &r->transfer) == NSERROR_OK;
+ }
+ 
+@@ -267,7 +281,9 @@
+ 			r->expose.length = 0;
+ 			if (r->post && (status == 301 || status == 302 || status == 303)) {
+-				page_fetch_post_bytes -= strlen(r->post);
++				page_fetch_post_bytes -= r->post_size;
+ 				free(r->post);
+ 				r->post = NULL;
++				r->post_size = 0;
++				r->body_dropped = true;
+ 			}
+ 			if (page_fetch_start_transfer(r)) return;
+@@ -311,17 +327,35 @@
+ 	duk_size_t len, postlen = 0, acceptlen;
+ 	const char *s = dukky_utf8_argument(ctx, 0, &len);
+-	const char *post = duk_is_null(ctx, 1) ? NULL : dukky_utf8_argument(ctx, 1, &postlen);
++	const char *post = NULL;
++	if (duk_is_buffer_data(ctx, 1)) {
++		post = duk_get_buffer_data(ctx, 1, &postlen);
++		if (!post && postlen) return DUK_RET_TYPE_ERROR;
++		if (!post) post = "";
++	} else if (!duk_is_null(ctx, 1)) post = dukky_utf8_argument(ctx, 1, &postlen);
+ 	const char *accept = duk_require_lstring(ctx, 2, &acceptlen);
+ 	bool follow = duk_require_boolean(ctx, 3);
+ 	bool permit_cors = duk_require_boolean(ctx, 4) && post == NULL && acceptlen <= 128;
++	bool credentials = duk_require_boolean(ctx, 5);
++	if (!duk_is_array(ctx, 6)) return DUK_RET_TYPE_ERROR;
++	duk_size_t fields = duk_get_length(ctx, 6), bytes = 0;
++	if (fields > 32) return DUK_RET_RANGE_ERROR;
++	for (duk_uarridx_t i = 0; i < fields; i++) {
++		duk_size_t length;
++		duk_get_prop_index(ctx, 6, i);
++		const char *field = duk_require_lstring(ctx, -1, &length);
++		if (length > 4096 || memchr(field, 0, length) || (bytes += length + 2) > 16384)
++			return DUK_RET_TYPE_ERROR;
++		duk_pop(ctx);
++	}
++	permit_cors = permit_cors && fields == 0;
+ 	unsigned live = 0;
+ 	size_t queued_post = 0;
+ 	for (struct page_fetch *p = w->requests; p; p = p->next) {
+ 		++live;
+-		if (p->post) queued_post += strlen(p->post);
++		if (p->post) queued_post += p->post_size;
+ 	}
+ 	if (live >= PAGE_FETCH_PENDING || page_fetch_live >= PAGE_FETCH_GLOBAL_PENDING ||
+ 	    postlen > PAGE_FETCH_GLOBAL_POST - page_fetch_post_bytes || len > 4096 || memchr(s, 0, len) ||
+-	    postlen > 65536 || postlen > 1024 * 1024 - queued_post || (post && memchr(post, 0, postlen)) || acceptlen > 1024)
++	    postlen > 65536 || postlen > 1024 * 1024 - queued_post || acceptlen > 1024)
+ 		return duk_error(ctx, DUK_ERR_TYPE_ERROR, "Fetch request exceeds supported limits");
+ 	for (size_t i = 0; i < acceptlen; i++) {
+@@ -357,5 +391,14 @@
+ 		if (!r->origin) { page_fetch_free(r); return duk_error(ctx, DUK_ERR_TYPE_ERROR, "Invalid page origin"); }
+ 	}
+-	r->post = post ? strdup(post) : NULL;
++	r->post = post ? malloc(postlen + 1) : NULL;
++	if (r->post) { memcpy(r->post, post, postlen); r->post[postlen] = 0; }
++	r->post_size = postlen;
++	r->credentials = credentials;
++	for (duk_uarridx_t i = 0; i < fields; i++) {
++		duk_get_prop_index(ctx, 6, i);
++		r->author_fields[i] = strdup(duk_get_string(ctx, -1));
++		duk_pop(ctx);
++		if (!r->author_fields[i]) { page_fetch_free(r); return DUK_RET_ERROR; }
++	}
+ 	r->accept = malloc(acceptlen + sizeof("Accept: "));
+ 	if (r->accept) {

@@ -1,0 +1,72 @@
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -79,4 +79,5 @@
+ 	struct dom_string *mimetype;
+ 	struct dom_string *encoding;
++	bool require_same_origin; /**< crossorigin requested without a CORS implementation */
+ 	bool already_started;
+ 	bool parser_inserted;
+--- a/content/handlers/html/script.c
++++ b/content/handlers/html/script.c
+@@ -73,5 +73,11 @@
+ 	if (!c->enable_scripting || c->aborted || !c->jsthread || !s->data.handle)
+ 		return;
+-	if (content_get_status(s->data.handle) == CONTENT_STATUS_DONE &&
++	/* Snapshot crossorigin when starting the request, then check both its
++	 * redirect chain and final representation before evaluating any bytes. */
++	bool allowed = !s->require_same_origin ||
++		(!hlcache_handle_crossed_origin(s->data.handle) &&
++		 nsurl_compare(content_get_url(&c->base), hlcache_handle_get_url(s->data.handle),
++				NSURL_SCHEME | NSURL_HOST | NSURL_PORT));
++	if (allowed && content_get_status(s->data.handle) == CONTENT_STATUS_DONE &&
+ 	    content_get_type(s->data.handle) == CONTENT_JS) {
+ 		size_t size;
+@@ -117,4 +123,5 @@
+ 
+ 	nscript->element = dom_node_ref(node);
++	nscript->require_same_origin = false;
+ 	nscript->already_started = false;
+ 	nscript->parser_inserted = false;
+@@ -468,4 +475,5 @@
+ 	nscript->force_async = !dynamic || async || (flags & DOM_HTML_SCRIPT_ELEMENT_FLAG_NON_BLOCKING);
+ 
++	nscript->require_same_origin = cors;
+ 	/* set up child fetch encoding and quirks */
+ 	child.charset = c->encoding;
+--- a/content/hlcache.c
++++ b/content/hlcache.c
+@@ -65,4 +65,5 @@
+ /** High-level cache handle */
+ struct hlcache_handle {
++	bool crossed_origin; /**< A redirect of this particular request changed origin. */
+ 	hlcache_entry *entry;		/**< Pointer to cache entry */
+ 
+@@ -528,4 +529,7 @@
+ 		break;
+ 	case LLCACHE_EVENT_REDIRECT:
++		if (!nsurl_compare(event->data.redirect.from, event->data.redirect.to,
++				NSURL_SCHEME | NSURL_HOST | NSURL_PORT))
++			ctx->handle->crossed_origin = true;
+ 		if (ctx->handle->cb != NULL) {
+ 			hlcache_event hlevent;
+@@ -874,4 +878,10 @@
+ 
+ /* See hlcache.h for documentation */
++bool hlcache_handle_crossed_origin(const hlcache_handle *handle)
++{
++	return handle->crossed_origin;
++}
++
++/* See hlcache.h for documentation */
+ nsurl *hlcache_handle_get_url(const hlcache_handle *handle)
+ {
+--- a/content/hlcache.h
++++ b/content/hlcache.h
+@@ -33,4 +33,7 @@
+ /** High-level cache handle */
+ typedef struct hlcache_handle hlcache_handle;
++
++/** True if any redirect in the request chain changed origin, including a trip back. */
++bool hlcache_handle_crossed_origin(const hlcache_handle *handle);
+ 
+ /** Context for retrieving a child object */

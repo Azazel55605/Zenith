@@ -165,3 +165,9 @@ missing entropy fails closed. An odd stride and random offset visit all 16K dyna
 ports before repeating. This is bounded collision avoidance, not a CSPRNG or proof
 of the stale-flow generator in the operator's VMware path. Loopback QEMU acceptance
 and actual VMware/proxy acceptance are separate observations.
+
+The timed `Tcp.WaitStatus` used by outbound connect and close now yields the
+socket owner with a scheduler sleep and checks a monotonic deadline. A guest
+trace showed this path parked in a device one-shot wait while the kernel and
+other threads continued ticking. The adapter verifies the original timer call
+and status signature before changing the build copy.

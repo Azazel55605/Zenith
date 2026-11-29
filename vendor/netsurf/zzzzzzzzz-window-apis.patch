@@ -1,0 +1,591 @@
+--- a/content/handlers/html/dom_event.c
++++ b/content/handlers/html/dom_event.c
+@@ -144,6 +144,11 @@
+ 	}
+ 	dom_string_unref(src);
+ 
++	struct content_html_object *preload = html_script_image(node);
++	if (preload && preload->script_image && nsurl_compare(url, preload->requested_url, NSURL_COMPLETE)) {
++		nsurl_unref(url);
++		return true;
++	}
+ 	/* Speculatively fetch the image */
+ 	success = html_fetch_object(htmlc, url, NULL, CONTENT_IMAGE, false);
+ 	nsurl_unref(url);
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -625,6 +625,7 @@
+ 		return error;
+ 	}
+ 
++	html->navigation_start_ms = html->base.time;
+ 	error = html_create_html_data(html, params);
+ 	if (error != NSERROR_OK) {
+ 		content_broadcast_error(&html->base, error, NULL);
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -103,6 +103,11 @@
+ 	struct nsurl *requested_url;
+ 	struct dom_node *element;
+ 	struct box *replacement;
++	int intrinsic_width, intrinsic_height;
++	bool notified_later, evicted;
++	bool script_image;  /**< Element owns this request, including while detached. */
++	bool obsolete;  /**< A later src replaced this request. */
++	bool counted;  /**< Contributes to the current layout load count. */
+ 	bool pending;
+ };
+ 
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -47,6 +47,42 @@
+ #include "html/box_inspect.h"
+ #include "html/object.h"
+ 
++struct content_html_object *html_script_image(dom_node *node)
++{
++	void *data = NULL;
++	if (node) dom_node_get_user_data(node, corestring_dom___ns_key_image_request, &data);
++	return data;
++}
++
++static void image_notify(void *pw)
++{
++	struct content_html_object *o = pw;
++	o->notified_later = false;
++	if (!o->script_image || ((html_content *)o->parent)->aborted) return;
++	dom_node *node = dom_node_ref(o->element);
++	fire_generic_dom_event(o->intrinsic_width ? corestring_dom_load : corestring_dom_error,
++		node, false, false);
++	dom_node_unref(node);
++}
++
++static void queue_image_event(struct content_html_object *o)
++{
++	o->notified_later = guit->misc->schedule(0, image_notify, o) == NSERROR_OK;
++}
++
++static void forget_script_image(struct content_html_object *o)
++{
++	if (o->notified_later) {
++		guit->misc->schedule(-1, image_notify, o);
++		o->notified_later = false;
++	}
++	if (o->script_image) {
++		void *previous;
++		dom_node_set_user_data(o->element, corestring_dom___ns_key_image_request, NULL, NULL, &previous);
++		o->script_image = false;
++	}
++}
++
+ /* break reference loop */
+ static void html_object_refresh(void *p);
+ 
+@@ -164,6 +200,13 @@
+ 	int x, y;
+ 	struct box *box;
+ 
++	if (o->script_image && (event->type == CONTENT_MSG_DONE || event->type == CONTENT_MSG_ERROR)) {
++		if (event->type == CONTENT_MSG_DONE) {
++			o->intrinsic_width = content_get_width(object);
++			o->intrinsic_height = content_get_height(object);
++		}
++		queue_image_event(o);
++	}
+ 	box = o->box;
+ 	/* Hidden images keep their handle and load contribution. They have
+ 	 * no presentation target until a later style exposes their node. */
+@@ -199,7 +242,8 @@
+ 
+ 	case CONTENT_MSG_DONE:
+ 		o->pending = false;
+-		c->base.active--;
++		if (o->counted) c->base.active--;
++		o->counted = false;
+ 		NSLOG(netsurf, INFO, "%d fetches active", c->base.active);
+ 
+ 		if (!box) break;
+@@ -233,7 +277,8 @@
+ 		o->content = NULL;
+ 
+ 		o->pending = false;
+-		c->base.active--;
++		if (o->counted) c->base.active--;
++		o->counted = false;
+ 		NSLOG(netsurf, INFO, "%d fetches active", c->base.active);
+ 
+ 		html_object_failed(box, c, o->background);
+@@ -567,7 +612,7 @@
+ 	if (error != NSERROR_OK)
+ 		return false;
+ 
+-	object->pending = true;
++	object->pending = object->counted = true;
+ 	for (page = c; page != NULL; page = page->page) {
+ 		page->base.active++;
+ 		NSLOG(netsurf, INFO, "%d fetches active", c->base.active);
+@@ -654,9 +699,10 @@
+ 			hlcache_handle_abort(object->content);
+ 			hlcache_handle_release(object->content);
+ 			object->content = NULL;
+-			if (object->box != NULL) {
++			if (object->pending) {
+ 				object->pending = false;
+-				htmlc->base.active--;
++				if (object->counted) htmlc->base.active--;
++				object->counted = false;
+ 				NSLOG(netsurf, INFO, "%d fetches active",
+ 				      htmlc->base.active);
+ 			}
+@@ -699,6 +745,7 @@
+ 	while (html->object_list != NULL) {
+ 		struct content_html_object *victim = html->object_list;
+ 
++		forget_script_image(victim);
+ 		if (victim->content != NULL) {
+ 			NSLOG(netsurf, INFO, "object %p", victim->content);
+ 
+@@ -728,8 +775,8 @@
+ 		html->old_objects = o->next;
+ 		/* Images belong to their DOM element across display:none or a
+ 		 * media-dependent background change, even when uncacheable. */
+-		if (!commit || o->replacement || (!o->element && !o->box) ||
+-		    (o->permitted_types == CONTENT_IMAGE && html_node_is_connected(html, o->element))) {
++		if (!commit || o->replacement || (!o->element && !o->box) || o->script_image ||
++		    (!o->obsolete && o->permitted_types == CONTENT_IMAGE && html_node_is_connected(html, o->element))) {
+ 			if (commit) o->box = o->replacement;
+ 			o->replacement = NULL;
+ 			o->next = keep;
+@@ -742,7 +789,7 @@
+ 
+ 	html->object_list = drop;
+ 	for (struct content_html_object *o = drop; o; o = o->next) {
+-		if (o->pending) html->base.active--;
++		if (o->counted) html->base.active--;
+ 		if (commit && o->box && o->content && html->bw &&
+ 		    content_get_type(o->content) != CONTENT_NONE)
+ 			content_close(o->content);
+@@ -755,12 +802,12 @@
+ }
+ 
+ /* exported interface documented in html/object.h */
+-bool
+-html_fetch_object(html_content *c,
++static bool
++html_fetch_object_for(html_content *c,
+ 		  nsurl *url,
+ 		  struct box *box,
+ 		  content_type permitted_types,
+-		  bool background)
++		  bool background, dom_node *script_node)
+ {
+ 	struct content_html_object *object;
+ 	hlcache_handle_callback object_callback;
+@@ -770,13 +817,32 @@
+ 	/* If we've already been aborted, don't bother attempting the fetch */
+ 	if (c->aborted)
+ 		return true;
++
++	if (box && !background && permitted_types == CONTENT_IMAGE) {
++		object = html_script_image(c->converting_element);
++		if (object && !object->evicted && object->requested_url &&
++		    nsurl_compare(url, object->requested_url, NSURL_COMPLETE)) {
++			bool from_old = false;
++			for (struct content_html_object *old = c->old_objects; old; old = old->next)
++				if (old == object) { from_old = true; break; }
++			if (from_old) object->replacement = box;
++			else object->box = box;
++			if (object->pending && !object->counted) {
++				object->counted = true;
++				c->base.active++;
++			}
++			if (object->content && content_get_status(object->content) == CONTENT_STATUS_DONE)
++				html_object_done(box, object->content, false);
++			return true;
++		}
++	}
+ 
+ 	/* Transfer a previously acquired handle after the replacement tree is
+ 	 * complete. In particular, redirects and Cache-Control: no-store do
+ 	 * not turn a viewport change into a second network request. */
+ 	if (c->rebuilding_boxes && box != NULL) {
+ 		for (object = c->old_objects; object; object = object->next) {
+-			if (object->element == c->converting_element && !object->replacement &&
++			if (!object->obsolete && object->element == c->converting_element && !object->replacement &&
+ 			    (object->box || object->element) && object->background == background &&
+ 			    object->permitted_types == permitted_types &&
+ 			    nsurl_compare(url, object->requested_url, NSURL_COMPLETE)) {
+@@ -799,7 +865,7 @@
+ 		return false;
+ 	}
+ 
+-	if (box == NULL) {
++	if (box == NULL && !script_node) {
+ 		object_callback = html_object_nobox_callback;
+ 	} else {
+ 		object_callback = html_object_callback;
+@@ -821,24 +887,102 @@
+ 					&child,
+ 					object->permitted_types,
+ 					&object->content);
+-	if (error != NSERROR_OK) {
++	if (error != NSERROR_OK && (!script_node || error == NSERROR_NOMEM)) {
+ 		free(object);
+ 		return error != NSERROR_NOMEM;
+ 	}
+ 
+ 	object->requested_url = nsurl_ref(url);
+-	object->element = box && c->converting_element ? dom_node_ref(c->converting_element) : NULL;
+-	object->pending = box != NULL;
++	object->script_image = script_node != NULL;
++	object->element = dom_node_ref(script_node ? script_node : box ? c->converting_element : NULL);
++	object->pending = (box || script_node) && object->content != NULL;
++	if (script_node) {
++		void *previous;
++		if (dom_node_set_user_data(script_node, corestring_dom___ns_key_image_request, object, NULL, &previous) != DOM_NO_ERR) {
++			if (object->content) hlcache_handle_release(object->content);
++			dom_node_unref(object->element);
++			nsurl_unref(object->requested_url);
++			free(object);
++			return false;
++		}
++		if (!object->pending) queue_image_event(object);
++	}
+ 
+ 	/* add to content object list */
+ 	object->next = c->object_list;
+ 	c->object_list = object;
+ 
+ 	c->num_objects++;
+-	if (box != NULL) {
++	if (box) {
++		object->counted = true;
+ 		c->base.active++;
+ 		NSLOG(netsurf, INFO, "%d fetches active", c->base.active);
+ 	}
+ 
+ 	return true;
+ }
++
++bool html_fetch_object(html_content *c, nsurl *url, struct box *box,
++		content_type permitted_types, bool background)
++{
++	return html_fetch_object_for(c, url, box, permitted_types, background, NULL);
++}
++
++struct content_html_object *html_image_for_node(html_content *c, dom_node *node)
++{
++	struct content_html_object *owned = html_script_image(node);
++	if (!node || owned) return owned;
++	struct content_html_object *lists[] = { c->object_list, c->old_objects };
++	for (size_t i = 0; i < 2; i++)
++		for (struct content_html_object *o = lists[i]; o; o = o->next)
++			if (!o->obsolete && !o->background && o->permitted_types == CONTENT_IMAGE &&
++			    o->element == node) return o;
++	return NULL;
++}
++
++bool html_image_set_src(html_content *c, dom_node *node, nsurl *url)
++{
++	/* The visible box can still paint its old handle until the pending
++	 * restyle commits. A detached superseded request can be released now. */
++	struct content_html_object **lists[] = { &c->object_list, &c->old_objects };
++	size_t detached = 0;
++	struct content_html_object *oldest = NULL;
++	for (size_t i = 0; i < 2; i++) {
++		struct content_html_object **slot = lists[i];
++		while (*slot) {
++			struct content_html_object *o = *slot;
++			if (o->element == node && !o->background && o->permitted_types == CONTENT_IMAGE) {
++				if (url && !o->obsolete && o->script_image &&
++				    nsurl_compare(url, o->requested_url, NSURL_COMPLETE)) return true;
++				forget_script_image(o);
++				o->obsolete = true;
++				if (!o->box && !o->replacement) {
++					*slot = o->next;
++					if (o->counted) c->base.active--;
++					if (o->content) hlcache_handle_release(o->content);
++					nsurl_unref(o->requested_url);
++					dom_node_unref(o->element);
++					free(o);
++					if (i == 0 && c->num_objects) c->num_objects--;
++					continue;
++				}
++			}
++			if (o->script_image && o->content && !o->box && !o->replacement) {
++				detached++;
++				if (!o->pending && !o->notified_later) oldest = o;
++			}
++			slot = &o->next;
++		}
++	}
++	if (!url || !nsoption_bool(foreground_images)) return true;
++	/* Keep detached native decode handles bounded independently of the JS heap. */
++	if (detached >= 128) {
++		if (!oldest) return false;
++		/* Forget only the decoded surface. JS retains dimensions and complete;
++		 * layout can fetch the image again if it is attached much later. */
++		hlcache_handle_release(oldest->content);
++		oldest->content = NULL;
++		oldest->evicted = true;
++	}
++	return html_fetch_object_for(c, url, NULL, CONTENT_IMAGE, false, node);
++}
+--- a/content/handlers/html/object.h
++++ b/content/handlers/html/object.h
+@@ -27,6 +27,7 @@
+ struct html_content;
+ struct browser_window;
+ struct box;
++struct dom_node;
+ struct nsurl;
+ 
+ /**
+@@ -44,6 +45,11 @@
+  * \return true on success, false on memory exhaustion
+  */
+ bool html_fetch_object(struct html_content *c, struct nsurl *url, struct box *box, content_type permitted_types, bool background);
++
++/** Start a DOM Image request, retaining its identity across connection and reflow. */
++bool html_image_set_src(struct html_content *c, struct dom_node *element, struct nsurl *url);
++struct content_html_object *html_script_image(struct dom_node *node);
++struct content_html_object *html_image_for_node(struct html_content *c, struct dom_node *element);
+ 
+ /**
+  * release memory of content objects associated with a HTML content
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -131,6 +131,7 @@
+ 	dom_node *converting_element; /* borrowed during conversion of one element */
+ 
+ 	/** Whether scripts are enabled for this content */
++	uint64_t navigation_start_ms;
+ 	bool enable_scripting;
+ 	bool script_policy_seen;
+ 	enum html_script_policy header_script_policy;
+--- a/content/handlers/javascript/duktape/HTMLImageElement.bnd
++++ b/content/handlers/javascript/duktape/HTMLImageElement.bnd
+@@ -7,6 +7,54 @@
+  * Released under the terms of the MIT License,
+  *         http://www.opensource.org/licenses/mit-license
+  */
++
++class HTMLImageElement {
++	prologue %{
++#include "html/box.h"
++#include "html/box_construct.h"
++#include "html/private.h"
++#include "netsurf/content.h"
++#include "content/content.h"
++#include "html/object.h"
++#include "utils/corestrings.h"
++
++static html_content *image_document(duk_context *ctx)
++{
++	duk_push_global_object(ctx);
++	duk_get_prop_string(ctx, -1, dukky_magic_string_private);
++	window_private_t *w = duk_get_pointer(ctx, -1);
++	duk_pop_2(ctx);
++	return w && !w->closed_down ? w->htmlc : NULL;
++}
++
++static int image_natural_size(duk_context *ctx, dom_node *node, bool width)
++{
++	html_content *html = image_document(ctx);
++	struct content_html_object *o = html ? html_image_for_node(html, node) : NULL;
++	if (!o) return 0;
++	if (o->script_image) return width ? o->intrinsic_width : o->intrinsic_height;
++	if (!o->content || content_get_status(o->content) != CONTENT_STATUS_DONE) return 0;
++	return width ? content_get_width(o->content) : content_get_height(o->content);
++}
++static duk_ret_t image_dimension(duk_context *ctx, dom_node *node, bool width)
++{
++	/* A detached image uses the specified width/height if present, otherwise
++	 * its intrinsic dimensions. LibDOM uses (unsigned)-1 for a missing attribute. */
++	dom_ulong size = 0;
++	bool specified = false;
++	dom_element_has_attribute(node, width ? corestring_dom_width : corestring_dom_height, &specified);
++	if (specified) {
++		if (width) dom_html_image_element_get_width((dom_html_image_element *)node, &size);
++		else dom_html_image_element_get_height((dom_html_image_element *)node, &size);
++	} else {
++		size = image_natural_size(ctx, node, width);
++	}
++	duk_push_number(ctx, size);
++	return 1;
++}
++
++%};
++};
+ 
+ init HTMLImageElement(struct dom_html_element *html_image_element::html_element);
+ 
+@@ -28,13 +76,69 @@
+ getter HTMLImageElement::name();
+ setter HTMLImageElement::name();
+ 
+-getter HTMLImageElement::src();
+-setter HTMLImageElement::src();
++getter HTMLImageElement::src()
++%{
++	dom_string *src = NULL;
++	html_content *html = image_document(ctx);
++	if (dom_element_get_attribute(((node_private_t *)priv)->node, corestring_dom_src, &src) != DOM_NO_ERR)
++		return DUK_RET_ERROR;
++	nsurl *url = NULL;
++	if (src && dom_string_byte_length(src) && html) nsurl_join(html->base_url, dom_string_data(src), &url);
++	if (url) duk_push_string(ctx, nsurl_access(url));
++	else if (src) dukky_push_dom_string(ctx, src);
++	else duk_push_string(ctx, "");
++	if (url) nsurl_unref(url);
++	dom_string_unref(src);
++	return 1;
++%}
++setter HTMLImageElement::src()
++%{
++	duk_size_t len;
++	const char *value = dukky_utf8_argument(ctx, 0, &len);
++	dom_node *node = ((node_private_t *)priv)->node;
++	html_content *html = image_document(ctx);
++	dom_string *src = NULL;
++	if (!html || dom_string_create((const uint8_t *)value, len, &src) != DOM_NO_ERR)
++		return DUK_RET_ERROR;
++	dom_exception err = dom_element_set_attribute(node, corestring_dom_src, src);
++	nsurl *url = NULL;
++	if (err == DOM_NO_ERR && len) nsurl_join(html->base_url, dom_string_data(src), &url);
++	dom_string_unref(src);
++	bool ok = err == DOM_NO_ERR && html_image_set_src(html, node, url);
++	if (url) nsurl_unref(url);
++	if (!ok) return duk_error(ctx, DUK_ERR_RANGE_ERROR, "Image resource budget exceeded");
++	return 0;
++%}
++
++getter HTMLImageElement::complete()
++%{
++	dom_node *node = ((node_private_t *)priv)->node;
++	html_content *html = image_document(ctx);
++	struct content_html_object *o = html ? html_image_for_node(html, node) : NULL;
++	dom_string *src = NULL;
++	dom_element_get_attribute(node, corestring_dom_src, &src);
++	duk_push_boolean(ctx, !src || !dom_string_byte_length(src) || (o && !o->pending));
++	dom_string_unref(src);
++	return 1;
++%}
++getter HTMLImageElement::naturalWidth()
++%{
++	duk_push_int(ctx, image_natural_size(ctx, ((node_private_t *)priv)->node, true));
++	return 1;
++%}
++getter HTMLImageElement::naturalHeight()
++%{
++	duk_push_int(ctx, image_natural_size(ctx, ((node_private_t *)priv)->node, false));
++	return 1;
++%}
+ 
+ getter HTMLImageElement::useMap();
+ setter HTMLImageElement::useMap();
+ 
+-getter HTMLImageElement::height();
++getter HTMLImageElement::height()
++%{
++	return image_dimension(ctx, ((node_private_t *)priv)->node, false);
++%}
+ setter HTMLImageElement::height();
+ 
+ getter HTMLImageElement::hspace();
+@@ -43,5 +147,8 @@
+ getter HTMLImageElement::vspace();
+ setter HTMLImageElement::vspace();
+ 
+-getter HTMLImageElement::width();
++getter HTMLImageElement::width()
++%{
++	return image_dimension(ctx, ((node_private_t *)priv)->node, true);
++%}
+ setter HTMLImageElement::width();
+--- a/content/handlers/javascript/duktape/Window.bnd
++++ b/content/handlers/javascript/duktape/Window.bnd
+@@ -28,6 +28,65 @@
+ #include "netsurf/inttypes.h"
+ 
+ #include "content/handlers/javascript/duktape/window_fetch.inc"
++
++#include <nsutils/time.h>
++
++static duk_ret_t window_performance_now(duk_context *ctx)
++{
++	uint64_t current;
++	duk_push_this(ctx);
++	if (!duk_get_prop_string(ctx, -1, MAGIC(PerformanceOrigin))) return DUK_RET_TYPE_ERROR;
++	double origin = duk_get_number(ctx, -1);
++	nsu_getmonotonic_ms(&current);
++	duk_push_number(ctx, current >= origin ? (double)current - origin : 0);
++	return 1;
++}
++
++static duk_ret_t window_image_constructor(duk_context *ctx)
++{
++	if (!duk_is_constructor_call(ctx)) return DUK_RET_TYPE_ERROR;
++	unsigned width = 0, height = 0;
++	duk_idx_t argc = duk_get_top(ctx);
++	if (argc > 0) width = duk_to_uint32(ctx, 0);
++	if (argc > 1) height = duk_to_uint32(ctx, 1);
++	window_private_t *w = page_fetch_window(ctx);
++	if (!w || w->closed_down) return DUK_RET_ERROR;
++	dom_string *name;
++	dom_element *image = NULL;
++	if (dom_string_create((const uint8_t *)"img", 3, &name) != DOM_NO_ERR) return DUK_RET_ERROR;
++	dom_exception err = dom_document_create_element_ns(w->htmlc->document,
++			corestring_dom_html_namespace, name, &image);
++	dom_string_unref(name);
++	if (err != DOM_NO_ERR) return DUK_RET_ERROR;
++	if (argc > 0) err = dom_html_image_element_set_width((dom_html_image_element *)image, width);
++	if (argc > 1 && err == DOM_NO_ERR) err = dom_html_image_element_set_height((dom_html_image_element *)image, height);
++	if (err == DOM_NO_ERR) dukky_push_node(ctx, (dom_node *)image);
++	dom_node_unref(image);
++	return err == DOM_NO_ERR ? 1 : DUK_RET_ERROR;
++}
++
++static void window_install_globals(duk_context *ctx, html_content *html)
++{
++	uint64_t current;
++	nsu_getmonotonic_ms(&current);
++	double elapsed = current >= html->navigation_start_ms ? current - html->navigation_start_ms : 0;
++	duk_push_object(ctx);
++	duk_push_number(ctx, html->navigation_start_ms);
++	duk_put_prop_string(ctx, -2, MAGIC(PerformanceOrigin));
++	duk_push_c_function(ctx, window_performance_now, 0);
++	duk_put_prop_string(ctx, -2, "now");
++	duk_push_string(ctx, "timeOrigin");
++	duk_push_number(ctx, duk_get_now(ctx) - elapsed);
++	duk_def_prop(ctx, -3, DUK_DEFPROP_HAVE_VALUE | DUK_DEFPROP_SET_ENUMERABLE);
++	duk_put_prop_string(ctx, 0, "performance");
++
++	duk_push_c_function(ctx, window_image_constructor, DUK_VARARGS);
++	duk_get_global_string(ctx, PROTO_MAGIC);
++	duk_get_prop_string(ctx, -1, PROTO_NAME(HTMLIMAGEELEMENT));
++	duk_remove(ctx, -2);
++	duk_put_prop_string(ctx, -2, "prototype");
++	duk_put_prop_string(ctx, 0, "Image");
++}
+ 
+ #define WINDOW_CALLBACKS MAGIC(WindowCallbacks)
+ #define HANDLER_MAGIC MAGIC(HANDLER_MAP)
+@@ -295,6 +354,7 @@
+ 	/* element window */
+ 	priv->win = win;
+ 	priv->htmlc = htmlc;
++	window_install_globals(ctx, htmlc);
+ 	priv->schedule_ring = NULL;
+ 	priv->closed_down = false;
+ 	priv->requests = NULL;
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -374,6 +374,7 @@
+ CORESTRING_DOM_STRING(__ns_key_file_name_node_data);
+ CORESTRING_DOM_STRING(__ns_key_image_coords_node_data);
+ CORESTRING_DOM_STRING(__ns_key_html_content_data);
++CORESTRING_DOM_STRING(__ns_key_image_request);
+ CORESTRING_DOM_STRING(__ns_key_canvas_node_data);
+ 
+ /* unusual DOM strings */

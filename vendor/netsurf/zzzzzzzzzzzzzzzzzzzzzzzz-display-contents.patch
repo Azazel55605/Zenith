@@ -1,0 +1,113 @@
+--- a/content/handlers/javascript/duktape/computed_style.inc
++++ b/content/handlers/javascript/duktape/computed_style.inc
+@@ -18,7 +18,7 @@
+ 	"", "inline", "block", "list-item", "run-in", "inline-block", "table",
+ 	"inline-table", "table-row-group", "table-header-group", "table-footer-group",
+ 	"table-row", "table-column-group", "table-column", "table-cell", "table-caption",
+-	"none", "flex", "inline-flex", "grid", "inline-grid"
++	"none", "flex", "inline-flex", "grid", "inline-grid", "contents"
+ };
+ 
+ static void css_decimal(char *out, size_t capacity, css_fixed fixed)
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -93,7 +93,8 @@
+ 	DETAILS_CLOSED = 1 << 14,
+ 	DETAILS_HAS_SUMMARY = 1 << 15,
+ 	DETAILS_PRIMARY_SUMMARY = 1 << 16,
+-	DETAILS_DEFAULT_SUMMARY = 1 << 17
++	DETAILS_DEFAULT_SUMMARY = 1 << 17,
++	STYLE_ONLY = 1 << 18 /* display:contents entry used during style inheritance */
+ } box_flags;
+ 
+ 
+--- a/content/handlers/html/box_construct.h
++++ b/content/handlers/html/box_construct.h
+@@ -98,6 +98,8 @@
+  * \return The box if there is one
+  */
+ struct box *box_for_node(struct dom_node *node);
++/* Includes style-only entries that are absent from the layout tree. */
++struct box *box_binding_for_node(struct dom_node *node);
+ 
+ /**
+  * Extract a URL from a relative link, handling junk like whitespace and
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -71,7 +71,7 @@
+ 
+ 	if (b->node != NULL) {
+ 		/* Hidden descendants may never be visited by the next box tree. */
+-		if (box_for_node(b->node) == b) {
++		if (box_binding_for_node(b->node) == b) {
+ 			void *old;
+ 			dom_node_set_user_data(b->node, corestring_dom___ns_key_box_node_data,
+ 					NULL, NULL, &old);
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -124,6 +124,7 @@
+ 	BOX_INLINE_FLEX,     /* CSS_DISPLAY_INLINE_FLEX */
+ 	BOX_FLEX,            /* CSS_DISPLAY_GRID */
+ 	BOX_INLINE_FLEX,     /* CSS_DISPLAY_INLINE_GRID */
++	BOX_BLOCK,           /* CSS_DISPLAY_CONTENTS: supplies inherited style only */
+ };
+ 
+ 
+@@ -185,7 +186,7 @@
+ 			if (err != DOM_NO_ERR || parent_node == NULL)
+ 				break;
+ 
+-			parent_box = box_for_node(parent_node);
++			parent_box = box_binding_for_node(parent_node);
+ 
+ 			if (parent_box != NULL) {
+ 				if (current_node == n) props->direct_parent = parent_box;
+@@ -578,7 +579,7 @@
+ 	assert(ctx->n != NULL);
+ 
+ 	if (ctx->synchronous) {
+-		struct box *previous = box_for_node(ctx->n);
++		struct box *previous = box_binding_for_node(ctx->n);
+ 		if (previous != NULL) {
+ 			struct previous_binding *binding = talloc(ctx->bctx, struct previous_binding);
+ 			void *old;
+@@ -748,6 +749,12 @@
+ 				box->styles->styles[CSS_PSEUDO_ELEMENT_BEFORE]);
+ 	}
+ 
++	if (css_display == CSS_DISPLAY_CONTENTS && !props.node_is_root) {
++		/* Form controls and replaced elements have no independently laid-out children. */
++		if ((box->flags & (IS_REPLACED | IFRAME)) || box->gadget || box->type == BOX_BR)
++			box->type = BOX_NONE;
++		else if (box->type != BOX_NONE) box->flags |= STYLE_ONLY;
++	}
+ 	if (box->type == BOX_NONE || (ns_computed_display(box->style,
+ 			props.node_is_root) == CSS_DISPLAY_NONE &&
+ 			props.node_is_root == false)) {
+@@ -780,6 +787,11 @@
+ 
+ 	/* Attach box to DOM node */
+ 	box->node = dom_node_ref(ctx->n);
++	if (box->flags & STYLE_ONLY) {
++		/* Keep the element for inheritance, attributes and event ancestry.
++		 * Its children find the nearest actual block or flex/grid parent. */
++		return true;
++	}
+ 
+ 	if (props.inline_container == NULL &&
+ 			(box->type == BOX_INLINE ||
+@@ -1600,8 +1612,13 @@
+ }
+ 
+ 
+-/* exported function documented in html/box_construct.h */
+ struct box *box_for_node(dom_node *n)
++{
++	struct box *box = box_binding_for_node(n);
++	return box && !(box->flags & STYLE_ONLY) ? box : NULL;
++}
++
++struct box *box_binding_for_node(dom_node *n)
+ {
+ 	struct box *box = NULL;
+ 	dom_exception err;

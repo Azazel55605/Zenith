@@ -1,0 +1,45 @@
+--- a/include/dom/events/document_event.h
++++ b/include/dom/events/document_event.h
+@@ -93,4 +93,6 @@
+         struct dom_node *target, struct dom_node *changed, dom_string *name,
+         dom_string *ns, dom_string *previous, bool removed);
++/* The embedding owns the event-only Window target and detaches it at teardown. */
++void dom_document_set_window_target(dom_document_event *doc, struct dom_node *target);
+ void dom_document_set_observer_hook(dom_document_event *doc, unsigned mask,
+         dom_mutation_observer_hook hook, void *context);
+--- a/src/events/document_event.h
++++ b/src/events/document_event.h
+@@ -40,4 +40,5 @@
+ 			/**< The default action fetecher */
+ 	bool defer_unobserved_mutation_timestamps;
++        struct dom_node *window_target;
+         unsigned observer_mask;
+         dom_mutation_observer_hook observer;
+--- a/src/events/document_event.c
++++ b/src/events/document_event.c
+@@ -65,4 +65,5 @@
+ 
+ 	dei->defer_unobserved_mutation_timestamps = false;
++        dei->window_target = NULL;
+         dei->observer_mask = 0;
+         dei->observer = NULL;
+@@ -89,4 +90,9 @@
+ /*-------------------------------------------------------------------------*/
+ /* Public API */
++void dom_document_set_window_target(dom_document_event *doc, struct dom_node *target)
++{
++	doc->dei.window_target = target;
++}
++
+ void dom_document_set_observer_hook(dom_document_event *doc, unsigned mask,
+         dom_mutation_observer_hook hook, void *context)
+--- a/src/core/node.c
++++ b/src/core/node.c
+@@ -2464,4 +2464,7 @@
+ 				node = (dom_node_internal *)slot;
+ 				dom_node_unref(slot); /* still owned by its captured tree */
++			} else if (node->type == DOM_DOCUMENT_NODE && dei->window_target &&
++					!(dom_string_byte_length(evt->type) == 4 && !memcmp(dom_string_data(evt->type), "load", 4))) {
++				node = (dom_node_internal *)dei->window_target;
+ 			} else {
+ 				node = node->parent;

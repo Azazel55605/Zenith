@@ -1,0 +1,25 @@
+--- a/content/handlers/javascript/duktape/polyfill.js
++++ b/content/handlers/javascript/duktape/polyfill.js
+@@ -236,21 +236,7 @@
+     return r;
+   }
+   function abortError() { var e=Error("The operation was aborted"); e.name="AbortError"; return e; }
+-  function AbortController() {
+-    if (!(this instanceof AbortController)) throw TypeError("AbortController requires new");
+-    var target = document.createDocumentFragment(), aborted = false, reason;
+-    Object.defineProperties(target, {
+-      aborted:{get:function(){return aborted;}}, reason:{get:function(){return reason;}}
+-    });
+-    Object.defineProperty(this,"signal",{value:target});
+-    this.abort=function(value) {
+-      if(aborted) return;
+-      aborted=true; reason=value===undefined?abortError():value;
+-      var ev=document.createEvent("Event"); ev.initEvent("abort",false,false);
+-      target.dispatchEvent(ev);
+-      if(typeof target.onabort==="function") target.onabort.call(target,ev);
+-    };
+-  }
++  var AbortController = g.AbortController;
+   binding[2](function(id,status,url,redirected,bytes,fields,reason,cors) {
+     var entry=pending[id];
+     if (!entry) return;

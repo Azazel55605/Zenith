@@ -1,0 +1,196 @@
+--- a/include/dom/events/document_event.h
++++ b/include/dom/events/document_event.h
+@@ -83,6 +83,13 @@
+ 		(dom_string *type, dom_default_action_phase phase, 
+ 		void **pw);
+ 
++/**
++ * Allow generated mutation events without listeners to omit their clock read.
++ * The embedding's default mutation actions must not need a creation timestamp.
++ * Events delivered to listeners and events created with createEvent retain it.
++ */
++void dom_document_defer_unobserved_mutation_timestamps(dom_document_event *de);
++
+ dom_exception _dom_document_event_create_event(dom_document_event *de,
+ 		dom_string *type, struct dom_event **evt);
+ #define dom_document_event_create_event(d, t, e) \
+--- a/src/events/document_event.h
++++ b/src/events/document_event.h
+@@ -38,6 +38,7 @@
+ struct dom_document_event_internal {
+ 	dom_events_default_action_fetcher actions;
+ 			/**< The default action fetecher */
++	bool defer_unobserved_mutation_timestamps;
+ 	void *actions_ctx; /**< The default action fetcher context */
+ 	struct lwc_string_s *event_types[DOM_EVENT_COUNT];
+ 			/**< Events type names */
+--- a/src/events/document_event.c
++++ b/src/events/document_event.c
+@@ -63,6 +63,7 @@
+ 			return _dom_exception_from_lwc_error(err);
+ 	}
+ 
++	dei->defer_unobserved_mutation_timestamps = false;
+ 	dei->actions = actions;
+ 	dei->actions_ctx = actions_ctx;
+ 
+@@ -84,6 +85,10 @@
+ 
+ /*-------------------------------------------------------------------------*/
+ /* Public API */
++void dom_document_defer_unobserved_mutation_timestamps(dom_document_event *de)
++{
++	de->dei.defer_unobserved_mutation_timestamps = true;
++}
+ 
+ /**
+  * Create an Event object 
+--- a/src/events/event.h
++++ b/src/events/event.h
+@@ -31,6 +31,7 @@
+ 	dom_event_flow_phase phase;		/**< The event phase */
+ 	bool bubble;	/**< Whether this event is a bubbling event */
+ 	bool cancelable;	/**< Whether this event is cancelable */
++	bool timestamp_pending;
+ 	unsigned int timestamp;
+ 			/**< The timestamp this event is created */
+ 
+@@ -52,6 +53,8 @@
+ 	bool is_trusted;	/**< Whether this event is trusted */
+ };
+ 
++void _dom_event_materialise_timestamp(dom_event *evt);
++
+ /* Destructor */
+ void _dom_event_destroy(dom_event *evt);
+ 
+--- a/src/events/event.c
++++ b/src/events/event.c
+@@ -54,6 +54,8 @@
+ 
+ 	evt->namespace = NULL;
+ 
++	evt->timestamp = 0;
++	evt->timestamp_pending = false;
+ 	evt->refcnt = 1;
+ 	evt->in_dispatch = false;
+ 	evt->is_initialised = false;
+@@ -82,6 +84,12 @@
+ 	evt->in_dispatch = false;
+ }
+ 
++void _dom_event_materialise_timestamp(dom_event *evt)
++{
++	evt->timestamp = time(NULL);
++	evt->timestamp_pending = false;
++}
++
+ /* The virtual destroy function */
+ void _virtual_dom_event_destroy(dom_event *evt)
+ {
+@@ -98,6 +106,8 @@
+  */
+ void _dom_event_ref(dom_event *evt)
+ {
++	if (evt->timestamp_pending)
++		_dom_event_materialise_timestamp(evt);
+ 	evt->refcnt++;
+ }
+ 
+@@ -210,6 +220,8 @@
+  */
+ dom_exception _dom_event_get_timestamp(dom_event *evt, unsigned int *timestamp)
+ {
++	if (evt->timestamp_pending)
++		_dom_event_materialise_timestamp(evt);
+ 	*timestamp = evt->timestamp;
+ 	return DOM_NO_ERR;
+ }
+@@ -256,7 +268,8 @@
+ 	evt->cancelable = cancelable;
+ 	evt->is_initialised = true;
+ 
+-	evt->timestamp = time(NULL);
++	if (!evt->timestamp_pending)
++		evt->timestamp = time(NULL);
+ 
+ 	return DOM_NO_ERR;
+ }
+--- a/src/events/dispatch.c
++++ b/src/events/dispatch.c
+@@ -13,6 +13,15 @@
+ 
+ #include "utils/utils.h"
+ 
++static dom_exception dom_create_internal_mutation(dom_document *doc,
++		struct dom_mutation_event **evt)
++{
++	dom_exception err = _dom_mutation_event_create(evt);
++	if (err == DOM_NO_ERR)
++		(*evt)->base.timestamp_pending = doc->dei.defer_unobserved_mutation_timestamps;
++	return err;
++}
++
+ /**
+  * Dispatch a DOMNodeInserted/DOMNodeRemoved event
+  *
+@@ -31,7 +40,7 @@
+ 	dom_string *type = NULL;
+ 	dom_exception err;
+ 
+-	err = _dom_mutation_event_create(&evt);
++	err = dom_create_internal_mutation(doc, &evt);
+ 	if (err != DOM_NO_ERR)
+ 		return err;
+ 	
+@@ -77,7 +86,7 @@
+ 	dom_string *type = NULL;
+ 	dom_exception err;
+ 
+-	err = _dom_mutation_event_create(&evt);
++	err = dom_create_internal_mutation(doc, &evt);
+ 	if (err != DOM_NO_ERR)
+ 		return err;
+ 
+@@ -128,7 +137,7 @@
+ 	dom_string *type = NULL;
+ 	dom_exception err;
+ 
+-	err = _dom_mutation_event_create(&evt);
++	err = dom_create_internal_mutation(doc, &evt);
+ 	if (err != DOM_NO_ERR)
+ 		return err;
+ 	
+@@ -172,7 +181,7 @@
+ 	dom_string *type = NULL;
+ 	dom_exception err;
+ 
+-	err = _dom_mutation_event_create(&evt);
++	err = dom_create_internal_mutation(doc, &evt);
+ 	if (err != DOM_NO_ERR)
+ 		return err;
+ 	
+@@ -208,7 +217,7 @@
+ 	dom_string *type = NULL;
+ 	dom_exception err;
+ 
+-	err = _dom_mutation_event_create(&evt);
++	err = dom_create_internal_mutation(doc, &evt);
+ 	if (err != DOM_NO_ERR)
+ 		return err;
+ 	
+--- a/src/core/node.c
++++ b/src/core/node.c
+@@ -2495,6 +2495,12 @@
+ 		targets[ntargets++] = (dom_event_target *)dom_node_ref(target);
+ 	}
+ 
++	/* The embedding handles unobserved mutation notifications internally.
++	 * Stamp a publicly observable event before invoking any callbacks. */
++	if (evt->timestamp_pending &&
++			(ntargets != 0 || ((dom_node_internal *)et)->eti.listeners != NULL))
++		_dom_event_materialise_timestamp(evt);
++
+ 	/* Fill the target of the event */
+ 	evt->target = et;
+ 	evt->phase = DOM_CAPTURING_PHASE;

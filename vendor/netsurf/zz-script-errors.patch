@@ -1,0 +1,86 @@
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -224,4 +224,10 @@
+ bool html_page_restricts_scripts(struct hlcache_handle *h);
+ 
++/** Uncaught errors while evaluating script elements in the current document. */
++struct html_script_errors {
++	unsigned compile, runtime;
++};
++struct html_script_errors html_get_script_errors(struct hlcache_handle *h);
++
+ /**
+  * get the offset within the docuemnt of a fragment id
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -2149,4 +2149,16 @@
+ 
++/* Exported interface documented in html/html.h. */
++struct html_script_errors html_get_script_errors(hlcache_handle *h)
++{
++	struct html_script_errors errors = {0};
++	if (h != NULL && content_get_type(h) == CONTENT_HTML) {
++		html_content *html = (html_content *)hlcache_handle_get_content(h);
++		js_get_script_errors(html->jsthread, &errors.compile, &errors.runtime);
++	}
++	return errors;
++}
++
++
+ /**
+  * Retrieve layout coordinates of box with given id
+  *
+--- a/content/handlers/javascript/js.h
++++ b/content/handlers/javascript/js.h
+@@ -124,4 +124,7 @@
+ void js_destroythread(jsthread *thread);
+ 
++/** Return per-document counts; a document without a thread has zero errors. */
++void js_get_script_errors(const jsthread *thread, unsigned *compile, unsigned *runtime);
++
+ /**
+  * execute some javascript in a context
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -82,4 +82,5 @@
+ 	bool pending_destroy; /**< Whether this thread is pending destruction */
+ 	unsigned int in_use; /**< The number of times this thread is in use */
++	unsigned compile_errors, runtime_errors;
+ 	jsheap *heap; /**< The heap this thread belongs to */
+ 	duk_context *ctx; /**< The duktape thread context */
+@@ -1034,4 +1035,10 @@
+ 
+ /* exported interface documented in js.h */
++void js_get_script_errors(const jsthread *thread, unsigned *compile, unsigned *runtime)
++{
++	*compile = thread ? thread->compile_errors : 0;
++	*runtime = thread ? thread->runtime_errors : 0;
++}
++
+ bool
+ js_exec(jsthread *thread, const uint8_t *txt, size_t txtlen, const char *name)
+@@ -1065,4 +1072,5 @@
+ 					  (const char *)txt,
+ 					  txtlen) != 0) {
++		thread->compile_errors++;
+ 		NSLOG(dukky, DEBUG, "Failed to compile JavaScript input");
+ 		goto handle_error;
+@@ -1070,4 +1078,5 @@
+ 
+ 	if (duk_pcall(CTX, 0/*nargs*/) == DUK_EXEC_ERROR) {
++		thread->runtime_errors++;
+ 		NSLOG(dukky, DEBUG, "Failed to execute JavaScript");
+ 		goto handle_error;
+--- a/content/handlers/javascript/none/none.c
++++ b/content/handlers/javascript/none/none.c
+@@ -62,4 +62,10 @@
+ }
+ 
++void js_get_script_errors(const jsthread *thread, unsigned *compile, unsigned *runtime)
++{
++	(void)thread;
++	*compile = *runtime = 0;
++}
++
+ bool js_exec(jsthread *thread, const uint8_t *txt, size_t txtlen, const char *name)
+ {

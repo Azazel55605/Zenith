@@ -1,0 +1,186 @@
+--- a/content/handlers/javascript/WebIDL/dom.idl
++++ b/content/handlers/javascript/WebIDL/dom.idl
+@@ -381,6 +381,9 @@
+   readonly attribute DOMString wholeText;
+ };
+ [Exposed=Window]
++interface CDATASection : Text {};
++
++[Exposed=Window]
+ interface ProcessingInstruction : CharacterData {
+   readonly attribute DOMString target;
+ };
+--- a/content/handlers/javascript/duktape/Document.bnd
++++ b/content/handlers/javascript/duktape/Document.bnd
+@@ -186,6 +186,51 @@
+ 	dom_hubbub_parser_insert_chunk(htmlc->parser, (uint8_t *)nl, SLEN(nl));
+ 
+ 	return 0;
++%}
++
++method Document::createComment()
++%{
++	duk_size_t len;
++	const char *str = dukky_utf8_argument(ctx, 0, &len);
++	dom_string *value;
++	dom_node *node;
++	if (dom_string_create((const uint8_t *)str, len, &value) != DOM_NO_ERR) return DUK_RET_ERROR;
++	dom_exception err = dom_document_create_comment(priv->parent.node, value, &node);
++	dom_string_unref(value);
++	if (err != DOM_NO_ERR) return DUK_RET_ERROR;
++	dukky_push_node(ctx, node);
++	dom_node_unref(node);
++	return 1;
++%}
++
++method Document::createProcessingInstruction()
++%{
++	duk_size_t namesz, len;
++	const char *name = dukky_utf8_argument(ctx, 0, &namesz);
++	const char *data = dukky_utf8_argument(ctx, 1, &len);
++	dom_string *key = NULL, *value = NULL;
++	dom_node *node = NULL;
++	if (dom_string_create((const uint8_t *)name, namesz, &key) != DOM_NO_ERR) return DUK_RET_ERROR;
++	dom_exception err = dom_string_create((const uint8_t *)data, len, &value);
++	if (err == DOM_NO_ERR) {
++		for (size_t i = 1; i < len; i++) {
++			if (data[i-1] == '?' && data[i] == '>') { err = DOM_INVALID_CHARACTER_ERR; break; }
++		}
++	}
++	if (err == DOM_NO_ERR) err = dom_document_create_processing_instruction(priv->parent.node, key, value, &node);
++	dom_string_unref(key);
++	dom_string_unref(value);
++	if (err == DOM_INVALID_CHARACTER_ERR) {
++		duk_get_global_string(ctx, "DOMException");
++		duk_push_string(ctx, "Invalid processing instruction");
++		duk_push_string(ctx, "InvalidCharacterError");
++		duk_new(ctx, 2);
++		return duk_throw(ctx);
++	}
++	if (err != DOM_NO_ERR) return DUK_RET_ERROR;
++	dukky_push_node(ctx, node);
++	dom_node_unref(node);
++	return 1;
+ %}
+ 
+ method Document::createTextNode()
+--- a/content/handlers/javascript/duktape/Window.bnd
++++ b/content/handlers/javascript/duktape/Window.bnd
+@@ -540,6 +540,12 @@
+ getter Window::window()
+ %{
+ 	duk_push_this(ctx);
++	return 1;
++%}
++
++getter Window::self()
++%{
++	duk_push_global_object(ctx);
+ 	return 1;
+ %}
+ 
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -508,14 +508,18 @@
+ 		dom_node_unref(host);
+ 		break;
+ 	}
++	case DOM_CDATA_SECTION_NODE:
++		duk_push_string(ctx, PROTO_NAME(CDATASECTION));
++		break;
++	case DOM_PROCESSING_INSTRUCTION_NODE:
++		duk_push_string(ctx, PROTO_NAME(PROCESSINGINSTRUCTION));
++		break;
+ 	case DOM_ATTRIBUTE_NODE:
+-	case DOM_PROCESSING_INSTRUCTION_NODE:
+-	case DOM_DOCUMENT_TYPE_NODE:
++		case DOM_DOCUMENT_TYPE_NODE:
+ 	case DOM_NOTATION_NODE:
+ 	case DOM_ENTITY_REFERENCE_NODE:
+ 	case DOM_ENTITY_NODE:
+-	case DOM_CDATA_SECTION_NODE:
+-	default:
++		default:
+ 		/* Oh bum, just node then */
+ 		duk_push_string(ctx, PROTO_NAME(NODE));
+ 	}
+@@ -713,6 +717,24 @@
+ 	return result;
+ }
+ 
++static duk_ret_t character_constructor(duk_context *ctx)
++{
++	if (!duk_is_constructor_call(ctx)) return DUK_RET_TYPE_ERROR;
++	duk_size_t len = 0;
++	const char *str = duk_is_undefined(ctx, 0) || duk_get_top(ctx) == 0 ? "" : dukky_utf8_argument(ctx, 0, &len);
++	dom_string *value = NULL;
++	if (dom_string_create((const uint8_t *)str, len, &value) != DOM_NO_ERR) return DUK_RET_ERROR;
++	dom_node *node = NULL;
++	dom_document *doc = dukky_heap(ctx)->owner->document;
++	dom_exception err = duk_get_current_magic(ctx) ? dom_document_create_comment(doc, value, &node) :
++			dom_document_create_text_node(doc, value, &node);
++	dom_string_unref(value);
++	if (err != DOM_NO_ERR) return DUK_RET_ERROR;
++	dukky_push_node(ctx, node);
++	dom_node_unref(node);
++	return 1;
++}
++
+ static duk_ret_t event_constructor(duk_context *ctx)
+ {
+ 	if (!duk_is_constructor_call(ctx) || !duk_get_top(ctx))
+@@ -749,6 +771,9 @@
+ 	if (!strcmp(name, "CustomEvent") || !strcmp(name, "Event")) {
+ 		duk_push_c_function(ctx, event_constructor, DUK_VARARGS);
+ 		duk_set_magic(ctx, -1, !strcmp(name, "CustomEvent"));
++	} else if (!strcmp(name, "Text") || !strcmp(name, "Comment")) {
++		duk_push_c_function(ctx, character_constructor, DUK_VARARGS);
++		duk_set_magic(ctx, -1, !strcmp(name, "Comment"));
+ 	} else duk_push_c_function(ctx, dukky_bad_constructor, 0);
+ 	/* ... p[idx] ... proto cons */
+ 	duk_insert(ctx, -2);
+--- a/content/handlers/javascript/duktape/netsurf.bnd
++++ b/content/handlers/javascript/duktape/netsurf.bnd
+@@ -285,6 +285,42 @@
+ init HTMLVideoElement(struct dom_html_element *html_video_element::html_media_element);
+ 
+ init Text(struct dom_node_text *text::character_data);
++init CDATASection(struct dom_cdata_section *cdata::text);
++getter CharacterData::data()
++%{
++	dom_string *value = NULL;
++	if (dom_node_get_node_value(((node_private_t *)priv)->node, &value) != DOM_NO_ERR) return DUK_RET_ERROR;
++	dukky_push_dom_string(ctx, value);
++	dom_string_unref(value);
++	return 1;
++%}
++setter CharacterData::data()
++%{
++	duk_size_t len;
++	const char *str = dukky_utf8_argument(ctx, 0, &len);
++	dom_string *value = NULL;
++	if (dom_string_create((const uint8_t *)str, len, &value) != DOM_NO_ERR) return DUK_RET_ERROR;
++	dom_exception err = dom_node_set_node_value(((node_private_t *)priv)->node, value);
++	dom_string_unref(value);
++	return err == DOM_NO_ERR ? 0 : DUK_RET_ERROR;
++%}
++getter CharacterData::length()
++%{
++	dom_string *value = NULL;
++	if (dom_node_get_node_value(((node_private_t *)priv)->node, &value) != DOM_NO_ERR) return DUK_RET_ERROR;
++	dukky_push_dom_string(ctx, value);
++	dom_string_unref(value);
++	duk_push_number(ctx, duk_get_length(ctx, -1));
++	return 1;
++%}
++getter ProcessingInstruction::target()
++%{
++	dom_string *value = NULL;
++	if (dom_node_get_node_name(((node_private_t *)priv)->node, &value) != DOM_NO_ERR) return DUK_RET_ERROR;
++	dukky_push_dom_string(ctx, value);
++	dom_string_unref(value);
++	return 1;
++%}
+ init Comment(struct dom_node_comment *comment::character_data);
+ init ProcessingInstruction(struct dom_node_text *text::character_data);
+ 

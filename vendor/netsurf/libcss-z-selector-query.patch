@@ -1,0 +1,230 @@
+--- a/src/parse/parse.h
++++ b/src/parse/parse.h
+@@ -70,4 +70,8 @@
+ 		css_parser_optparams *params);
+ 
++/* Tokenize a complete selector list using the normal CSS lexer. */
++css_error css__parser_read_selectors(css_parser *parser, const uint8_t *data, size_t len,
++        css_error (*consume)(const parserutils_vector *, void *), void *pw);
++
+ css_error css__parser_parse_chunk(css_parser *parser, const uint8_t *data,
+ 		size_t len);
+--- a/src/parse/parse.c
++++ b/src/parse/parse.c
+@@ -333,4 +333,27 @@
+  * \return CSS_OK on success, appropriate error otherwise
+  */
++css_error css__parser_read_selectors(css_parser *parser, const uint8_t *data, size_t len,
++        css_error (*consume)(const parserutils_vector *, void *), void *pw)
++{
++    parserutils_error perr = parserutils_inputstream_append(parser->stream, data, len);
++    if (perr == PARSERUTILS_OK)
++        perr = parserutils_inputstream_append(parser->stream, NULL, 0);
++    if (perr != PARSERUTILS_OK)
++        return css_error_from_parserutils_error(perr);
++    const css_token *token;
++    css_error err;
++    size_t count = 0;
++    do {
++        err = getToken(parser, &token);
++        if (err == CSS_OK && ++count > 1024) err = CSS_NOMEM;
++    } while (err == CSS_OK && token->type != CSS_TOKEN_EOF);
++    if (err == CSS_OK) {
++        parserutils_vector_remove_last(parser->tokens);
++        err = consume(parser->tokens, pw);
++    }
++    discard_tokens(parser);
++    return err;
++}
++
+ css_error css__parser_completed(css_parser *parser)
+ {
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -1441,4 +1441,5 @@
+ 		{ FIRST, CSS_SELECTOR_PSEUDO_CLASS },
+ 		{ ROOT, CSS_SELECTOR_PSEUDO_CLASS },
++		{ SCOPE, CSS_SELECTOR_PSEUDO_CLASS },
+ 		{ NTH_CHILD, CSS_SELECTOR_PSEUDO_CLASS },
+ 		{ NTH_LAST_CHILD, CSS_SELECTOR_PSEUDO_CLASS },
+@@ -1923,6 +1924,41 @@
+ }
+ 
++/* The DOM API takes a selector list, not a recovering CSS stylesheet. */
++static css_error compile_query(const parserutils_vector *tokens, void *pw)
++{
++    css_language *c = pw;
++    css_rule *rule = NULL;
++    css_error err = css__stylesheet_rule_create(c->sheet, CSS_RULE_SELECTOR, &rule);
++    if (err != CSS_OK) return err;
++    /* Namespace prefixes cannot be resolved by the DOM query API. */
++    for (int32_t i = 0; parserutils_vector_peek(tokens, i); ++i) {
++        if (tokenIsChar(parserutils_vector_peek(tokens, i), '|')) { err = CSS_INVALID; break; }
++    }
++    if (err == CSS_OK) err = parseSelectorList(c, tokens, rule);
++    if (err == CSS_OK) {
++        const css_rule_selector *list = (const css_rule_selector *)rule;
++        if (rule->items > 128) err = CSS_NOMEM;
++        for (size_t i = 0; i < rule->items && err == CSS_OK; ++i) {
++            unsigned depth = 0;
++            for (const css_selector *s = list->selectors[i]; s; s = s->combinator) {
++                if (++depth > 64) { err = CSS_NOMEM; break; }
++            }
++        }
++    }
++    if (err == CSS_OK) err = css__stylesheet_add_rule(c->sheet, rule, NULL);
++    if (err != CSS_OK) css__stylesheet_rule_destroy(c->sheet, rule);
++    return err;
++}
++
++css_error css_stylesheet_parse_selectors(css_stylesheet *sheet, const uint8_t *text, size_t len)
++{
++    if (!sheet || !text || !sheet->parser || sheet->rule_list) return CSS_BADPARM;
++    if (!len) return CSS_INVALID;
++    if (len > 16384) return CSS_NOMEM;
++    return css__parser_read_selectors(sheet->parser, text, len, compile_query, sheet->parser_frontend);
++}
++
+ css_error parseSelectorList(css_language *c, const parserutils_vector *vector,
+-		css_rule *rule)
++        css_rule *rule)
+ {
+ 	css_error error;
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -212,4 +212,10 @@
+ 		const css_stylesheet *sheet);
+ 
++/** Parse one complete selector list into an empty sheet for DOM queries. */
++css_error css_stylesheet_parse_selectors(css_stylesheet *sheet, const uint8_t *text, size_t len);
++/** Match a candidate against that list without constructing/caching computed styles. */
++css_error css_selector_query_match(css_select_ctx *ctx, const css_stylesheet *sheet,
++        void *node, void *scope, css_select_handler *handler, void *pw, size_t *budget, bool *matched);
++
+ css_error css_select_ctx_count_sheets(css_select_ctx *ctx, uint32_t *count);
+ css_error css_select_ctx_get_sheet(css_select_ctx *ctx, uint32_t index,
+--- a/src/select/select.h
++++ b/src/select/select.h
+@@ -69,4 +69,5 @@
+  */
+ typedef struct css_select_state {
++	void *query_scope; /**< Scoping element for DOM selector queries */
+ 	bool collect_variables;
+ 	void *node;			/* Node we're selecting for */
+--- a/src/parse/propstrings.h
++++ b/src/parse/propstrings.h
+@@ -29,5 +29,5 @@
+ 	FIRST_CHILD, LINK, VISITED, HOVER, ACTIVE, FOCUS, LANG,
+ 	/* LEFT, RIGHT, -- already in properties */ FIRST,
+-	ROOT, NTH_CHILD, NTH_LAST_CHILD, NTH_OF_TYPE, NTH_LAST_OF_TYPE,
++	ROOT, SCOPE, NTH_CHILD, NTH_LAST_CHILD, NTH_OF_TYPE, NTH_LAST_OF_TYPE,
+ 	LAST_CHILD, FIRST_OF_TYPE, LAST_OF_TYPE, ONLY_CHILD,
+ 	ONLY_OF_TYPE, EMPTY, TARGET, ENABLED, DISABLED, CHECKED, NOT,
+--- a/src/parse/propstrings.c
++++ b/src/parse/propstrings.c
+@@ -65,5 +65,5 @@
+ 	SMAP("lang"),
+ 	SMAP("first"),
+-	SMAP("root"),
++	SMAP("root"), SMAP("scope"),
+ 	SMAP("nth-child"),
+ 	SMAP("nth-last-child"),
+--- a/src/select/strings.h
++++ b/src/select/strings.h
+@@ -30,4 +30,5 @@
+ 	lwc_string *only_of_type;
+ 	lwc_string *root;
++	lwc_string *scope;
+ 	lwc_string *empty;
+ 	lwc_string *target;
+--- a/src/select/strings.c
++++ b/src/select/strings.c
+@@ -112,5 +112,7 @@
+ 
+ 	error = lwc_intern_string(
+-			"root", SLEN("root"),
++			"scope", SLEN("scope"), &str->scope);
++	if (error != lwc_error_ok) return css_error_from_lwc_error(error);
++	error = lwc_intern_string("root", SLEN("root"),
+ 			&str->root);
+ 	if (error != lwc_error_ok)
+@@ -257,4 +259,5 @@
+ 	if (str->only_of_type != NULL)
+ 		lwc_string_unref(str->only_of_type);
++	if (str->scope != NULL) lwc_string_unref(str->scope);
+ 	if (str->root != NULL)
+ 		lwc_string_unref(str->root);
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -2557,4 +2557,62 @@
+ }
+ 
++/* Unlike style selection we must backtrack when a nearer matching ancestor
++ * or sibling does not satisfy the remainder of a compound selector. */
++static css_error query_chain(css_select_ctx *ctx, const css_selector *selector,
++        css_select_state *state, void *node, size_t *budget, unsigned depth, bool *matched)
++{
++    if (!*budget || depth >= 64) return CSS_NOMEM;
++    --*budget;
++    bool named = false;
++    *matched = false;
++    css_error err = state->handler->node_has_name(state->pw, node, &selector->data.qname, &named);
++    if (err != CSS_OK || !named) return err;
++    /* Charge every condition tested, including unsuccessful candidates. */
++    for (const css_selector_detail *detail = &selector->data; detail->next; ++detail) {
++        if (!*budget) return CSS_NOMEM;
++        --*budget;
++    }
++    css_pseudo_element pseudo;
++    err = match_details(ctx, node, &selector->data, state, matched, &pseudo);
++    if (err != CSS_OK || !*matched) return err;
++    if (pseudo != CSS_PSEUDO_ELEMENT_NONE) { *matched = false; return CSS_OK; }
++    if (!selector->combinator) return CSS_OK;
++
++    css_combinator comb = selector->data.comb;
++    *matched = false;
++    do {
++        if (comb == CSS_COMBINATOR_PARENT || comb == CSS_COMBINATOR_ANCESTOR)
++            err = state->handler->parent_node(state->pw, node, &node);
++        else
++            err = state->handler->sibling_node(state->pw, node, &node);
++        if (err != CSS_OK || !node) return err;
++        err = query_chain(ctx, selector->combinator, state, node, budget, depth + 1, matched);
++    } while (err == CSS_OK && !*matched &&
++            (comb == CSS_COMBINATOR_ANCESTOR || comb == CSS_COMBINATOR_GENERIC_SIBLING));
++    return err;
++}
++
++css_error css_selector_query_match(css_select_ctx *ctx, const css_stylesheet *sheet,
++        void *node, void *scope, css_select_handler *handler, void *pw, size_t *budget, bool *matched)
++{
++    if (!sheet->rule_list || sheet->rule_list->type != CSS_RULE_SELECTOR) return CSS_INVALID;
++    const css_rule_selector *rule = (const css_rule_selector *)sheet->rule_list;
++    struct css_node_data data = {0};
++    /* The query matcher only uses the callbacks, node and pseudo-class flags.
++     * Avoid clearing the style cascade's large property arrays per candidate. */
++    css_select_state state;
++    state.node = node;
++    state.node_data = &data;
++    state.handler = handler;
++    state.pw = pw;
++    state.query_scope = scope;
++    *matched = false;
++    for (size_t i = 0; i < rule->base.items && !*matched; ++i) {
++        css_error err = query_chain(ctx, rule->selectors[i], &state, node, budget, 0, matched);
++        if (err != CSS_OK) return err;
++    }
++    return CSS_OK;
++}
++
+ static inline bool match_nth(int32_t a, int32_t b, int32_t count)
+ {
+@@ -2713,5 +2771,7 @@
+ 							(num_after == 0);
+ 			}
+-		} else if (detail->qname.name == ctx->str.root) {
++		} else if (detail->qname.name == ctx->str.scope) {
++            *match = state->query_scope ? node == state->query_scope : is_root;
++        } else if (detail->qname.name == ctx->str.root) {
+ 			*match = is_root;
+ 		} else if (detail->qname.name == ctx->str.empty) {
