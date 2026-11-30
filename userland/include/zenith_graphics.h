@@ -58,6 +58,15 @@ static inline long zenith_gui_resize_enable(long handle){
     /* Negotiate dynamic capacity before the host can offer a larger viewport. */
     r=zenith_call(645,4,0,0);return r<0?r:0;
 }
+/* Kernel 0.0.84: also accept compact viewports down to 320x240, so the tiling WM can
+ * place more tiles. Only for programs whose layout works that small (zui_apply_viewport
+ * accepts it). Older kernels reject flags 3; the program then keeps 600x480. */
+static inline long zenith_gui_resize_enable_compact(long handle){
+    long r=zenith_call(614,(unsigned long)handle,3,0);
+    if(r==-22)r=zenith_call(614,(unsigned long)handle,1,0);
+    if(r<0)return r;
+    r=zenith_call(645,4,0,0);return r<0?r:0;
+}
 /* Framebuffer ABI 1: grow one private invocation-owned NX buffer. Negative on
  * resource refusal; no old pixels or viewport are changed by refusal. */
 static inline long zenith_gui_buffer(unsigned long bytes){return zenith_call(645,bytes,0,0);}

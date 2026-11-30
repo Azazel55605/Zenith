@@ -9,4 +9,5 @@ change	0.2.0	Tabs in the sidebar with the page in the content inset; bookmarks, 
 change	0.2.1	Pages fit the content inset; a sidebar button hides or shows the tabs; CSS Grid, Flex, variables, calc() and media queries; JPEG images; page source view
 change	0.3.0	Enable classic JavaScript for one local file or website in a tab. Pages can respond to clicks, update text and styling, and load external scripts over HTTP or verified HTTPS.
 change	0.4.0	Two tabs render independently and load resources concurrently. Adds SVG, form submissions, and broader CSS and JavaScript support. Requires kernel 0.0.83.
+change	0.4.1	Fits tiles down to 320×240 in the tiling WM on kernel 0.0.84 or later, so more windows show side by side
 planned	Live Google results and signed-out YouTube search and navigation.

@@ -22,6 +22,8 @@ internal sealed class MotionPlayer
     private PixelLayer? _overlay;
     private Rect _overlayFrom, _overlayTo;
     private int _overlayCornerFrom, _overlayCornerTo;
+    private readonly record struct Extra(PixelLayer Layer, Rect From, Rect To, int FromAlpha, int ToAlpha);
+    private readonly System.Collections.Generic.List<Extra> _extras = new();
 
     public bool Active { get; private set; }
     public MotionEnd LastEnd { get; private set; }
@@ -32,11 +34,14 @@ internal sealed class MotionPlayer
     public void Begin(int[] baseImage, PixelLayer? layer, Rect from, Rect to, int fromAlpha, int toAlpha, long now, long duration)
     {
         _base = baseImage; _layer = layer; _from = from; _to = to; _fromAlpha = fromAlpha; _toAlpha = toAlpha;
-        _start = now; _duration = duration; _slowFrames = 0; _overlay = null; _drawn = new Rect(0, 0, 0, 0); _whole = true;
+        _start = now; _duration = duration; _slowFrames = 0; _overlay = null; _extras.Clear(); _drawn = new Rect(0, 0, 0, 0); _whole = true;
         Frames = 0; WorstFrameMicros = 0; ElapsedMicros = 0; LastEnd = MotionEnd.None;
         Active = duration > 0;
         if (!Active) { LastEnd = MotionEnd.Finished; }
     }
+
+    /// <summary>Adds another layer moving at the same time, drawn above the earlier ones and below the overlay (tiles that reflow together).</summary>
+    public void AddLayer(PixelLayer layer, Rect from, Rect to, int fromAlpha, int toAlpha) => _extras.Add(new(layer, from, to, fromAlpha, toAlpha));
 
     /// <summary>Adds a layer drawn above the main one for the same animation, such as the taskbar over a window.</summary>
     public void SetOverlay(PixelLayer layer, Rect from, Rect to, int cornerFrom, int cornerTo)
@@ -71,7 +76,9 @@ internal sealed class MotionPlayer
         int p = MotionCurve.EaseOut(MotionCurve.Linear(ElapsedMicros, _duration));
         Rect layer = _layer is null ? new Rect(0, 0, 0, 0) : Between(_from, _to, p);
         Rect overlay = _overlay is null ? new Rect(0, 0, 0, 0) : Between(_overlayFrom, _overlayTo, p);
-        Rect now2 = layer.Union(overlay).Intersect(new Rect(0, 0, width, height));
+        Rect now2 = layer.Union(overlay);
+        foreach (Extra e in _extras) { now2 = now2.Union(Between(e.From, e.To, p)); }
+        now2 = now2.Intersect(new Rect(0, 0, width, height));
         if (_whole || _base.Length != frame.Length) { Array.Copy(_base, frame, frame.Length); Damage = new Rect(0, 0, width, height); _whole = false; }
         else
         {
@@ -81,6 +88,7 @@ internal sealed class MotionPlayer
         }
         _restored = new Rect(0, 0, 0, 0);
         _layer?.Draw(frame, width, height, layer, MotionCurve.Lerp(_fromAlpha, _toAlpha, p));
+        foreach (Extra e in _extras) { e.Layer.Draw(frame, width, height, Between(e.From, e.To, p), MotionCurve.Lerp(e.FromAlpha, e.ToAlpha, p)); }
         _overlay?.Draw(frame, width, height, overlay, 255, MotionCurve.Lerp(_overlayCornerFrom, _overlayCornerTo, p));
         _drawn = now2;
         return true;
@@ -105,6 +113,6 @@ internal sealed class MotionPlayer
 
     private void End(MotionEnd end)
     {
-        Active = false; LastEnd = end; _layer = null; _overlay = null; _base = Array.Empty<int>();
+        Active = false; LastEnd = end; _layer = null; _overlay = null; _extras.Clear(); _base = Array.Empty<int>();
     }
 }

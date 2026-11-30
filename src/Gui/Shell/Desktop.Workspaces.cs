@@ -9,7 +9,7 @@ internal sealed partial class Desktop
     private DesktopPreferences _desktopPreferences = new();
     private int _workspaceGeneration;
     private const int Alt = 3, Shift = 12, Control = 16;
-    private enum TileAction { Focus, Swap, Cycle, Split, Float, Desktop, MoveToDesktop }
+    private enum TileAction { Focus, Swap, Cycle, Split, Float, Desktop, MoveToDesktop, SendToDesktop, Layout }
     private readonly record struct TileKey(TileAction Action, int X = 0, int Y = 0);
     private readonly System.Collections.Generic.List<TileKey> _tilingKeys = new();
     private int _desktopModifiers, _switcherTabs, _switcherStep, _firstSwitcherStep;
@@ -26,6 +26,7 @@ internal sealed partial class Desktop
         {
             _sceneDirty = _composeAll = true;
         }
+        if (Windows.SetDefaultTileLayout((TileLayout)preferences.TileLayout)) { _sceneDirty = _composeAll = true; }
         Windows.SetBehavior(new WindowBehavior(preferences.FocusMode, preferences.FocusDelay, preferences.RaiseOnClick,
             preferences.RaiseOnFocus, preferences.TitleDoubleClick, preferences.MaximizeButtonAction,
             preferences.ScreenSnap, preferences.WindowSnapDistance));
@@ -48,9 +49,12 @@ internal sealed partial class Desktop
         if (control)
         {
             if (scan == 0x21 && !shift) { return new(TileAction.Float); }
+            if (scan == 0x39) { return new(TileAction.Layout, shift ? -1 : 1); }
             return scan is >= 0x02 and <= 0x09
                 ? new TileKey(shift ? TileAction.MoveToDesktop : TileAction.Desktop, scan - 0x02) : null;
         }
+        // Left Alt+Shift+number sends the focused window to that desktop and stays here.
+        if (shift && scan is >= 0x02 and <= 0x09) { return new(TileAction.SendToDesktop, scan - 0x02); }
         TileAction direction = shift ? TileAction.Swap : TileAction.Focus;
         return scan switch
         {
@@ -127,6 +131,8 @@ internal sealed partial class Desktop
                     case TileAction.Split: Windows.AdjustTileSplit(key.X); break;
                     case TileAction.Cycle: Windows.StepTile(key.X); break;
                     case TileAction.Float: Windows.ToggleFloating(); break;
+                    case TileAction.Layout: Windows.StepTileLayout(key.X); break;
+                    case TileAction.SendToDesktop: Windows.SendToDesktop(key.X); break;
                     case TileAction.Desktop:
                     case TileAction.MoveToDesktop:
                         if (key.X < Windows.DesktopCount && key.X != Windows.ActiveDesktopIndex)
@@ -184,6 +190,7 @@ internal sealed partial class Desktop
         int percent = SystemConfiguration.Settings.AnimationPercent;
         if (_lock.IsLocked || _portal.IsOpen || _sunset.IsOpen || percent == 0 || _desktopPreferences.DesktopMotion == 0 || !MotionMemory()) { return true; }
 
+        if (StartWorkspaceSlide(percent)) { return true; }
         var bounds = _scene.Bounds;
         _motionLayer.Capture(_scene.Pixels, _scene.Width, _scene.Height, bounds);
         var (shown, docked) = WantedBar();

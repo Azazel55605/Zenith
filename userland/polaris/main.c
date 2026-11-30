@@ -703,7 +703,7 @@ int main(int argc,char **argv){
     zui_apply_appearance(&ui);
     if(!open_window()){print("polaris: graphical session required\n");return 1;}
     int result=0;
-    if(zenith_gui_interactive(handle)<0||zenith_gui_resize_enable(handle)<0){print("polaris: interactive client support required\n");result=1;goto end;}
+    if(zenith_gui_interactive(handle)<0||zenith_gui_resize_enable_compact(handle)<0){print("polaris: interactive client support required\n");result=1;goto end;}
     ui.hover_supported=zenith_gui_pointer_motion(handle)==0;
     if(!open_tab()){print("polaris: this kernel has no terminal sessions\n");result=1;goto end;}
     long clock=zui_motion_clock();if(clock>=0){ui.now=clock;now_ms=clock;}

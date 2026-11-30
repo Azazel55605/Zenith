@@ -267,7 +267,11 @@ reset. No motion is sent while a content drag holds the button (event 6 applies)
 
 Native clients explicitly enable call **614** `(owned_handle, 1, 0)` to permit
 window resize and maximize/restore. Legacy clients remain fixed-size. The minimum
-client viewport is 600×480; the maximum is 1920×1000 pixels. This is window sizing,
+client viewport is 600×480; the maximum is 1920×1000 pixels. Since kernel 0.0.84,
+`(owned_handle, 3, 0)` also accepts compact viewports down to 320×240, so the
+tiling WM can place more tiles. Older kernels return -22 for flags 3; the
+`zenith_gui_resize_enable_compact` helper then retries with flags 1. Use it only
+when the program lays out at that size; `zui_apply_viewport` accepts it. This is window sizing,
 not a display-mode or DPI/scaling service. Maximization uses the desktop work area,
 retaining the taskbar and trusted title bar, within the advertised bound.
 

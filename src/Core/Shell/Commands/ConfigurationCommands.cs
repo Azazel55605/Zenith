@@ -8,7 +8,7 @@ namespace Zenith.Core.Shell.Commands;
 
 internal static class ConfigurationCommands
 {
-    private const string SettingsUsage = "settings [show | set keyboard|timezone|session|animations|taskbar|panel-position|tile-split|windows|wallpaper|cursor|cursor-size|decoration|widgets|buttons|splash|login|boot|sounds|icons|sound-level|sound-off|translucency VALUE | set idle-lock MINUTES GRACE_SECONDS | set tile-gaps INNER OUTER | set appearance dark|light ACCENT | set materials solid|transparent|blur|background|background-blur]";
+    private const string SettingsUsage = "settings [show | set keyboard|timezone|session|animations|taskbar|panel-position|tile-split|tile-layout|windows|wallpaper|cursor|cursor-size|decoration|widgets|buttons|splash|login|boot|sounds|icons|sound-level|sound-off|translucency VALUE | set idle-lock MINUTES GRACE_SECONDS | set tile-gaps INNER OUTER | set appearance dark|light ACCENT | set materials solid|transparent|blur|background|background-blur]";
 
     public static void Register(Action<Command> add)
     {
@@ -24,8 +24,10 @@ internal static class ConfigurationCommands
         c.WriteLine("Session: " + SessionModes.Name(SessionRuntime.Selected.Mode));
         c.WriteLine("Alt+Arrow focuses a tile. Alt+Shift+Arrow swaps it with its neighbor.");
         c.WriteLine("Alt+Page Up/Down cycles through every tile on this desktop, including overflow pages.");
-        c.WriteLine("Alt+Minus/Equal adjusts the primary column. Ctrl+Alt+F toggles floating. F11 toggles fullscreen.");
-        c.WriteLine("Ctrl+Alt+Left/Right or 1-8 selects a desktop. Add Shift to take the focused window.");
+        c.WriteLine("Alt+Minus/Equal grows or shrinks the focused tile. Ctrl+Alt+F toggles floating. F11 toggles fullscreen.");
+        c.WriteLine("Ctrl+Alt+Space picks the next layout for this desktop (master, dwindle, bsp, grid, monocle); add Shift for the previous one.");
+        c.WriteLine("Drag a tile by its title onto another tile to swap them.");
+        c.WriteLine("Ctrl+Alt+Left/Right or 1-8 selects a desktop. Add Shift to take the focused window. Alt+Shift+1-8 sends it and stays.");
         c.WriteLine("Alt+Tab switches windows. Alt+Space opens Prism. Ctrl+Alt+Shift+T opens a recovery terminal.");
         c.WriteLine("Set the inner and outer tile gaps in Meridian under Window Behavior, or use settings set tile-gaps INNER OUTER.");
         c.WriteLine("In Meridian, use Virtual Desktops to manage desktops and Taskbar to choose the panel edge.");
@@ -135,6 +137,7 @@ internal static class ConfigurationCommands
             var desktop = settings.DesktopPreferences;
             c.WriteLine("idle-lock=" + desktop.IdleSeconds / 60 + " min, grace=" + desktop.GraceSeconds + " s");
             c.WriteLine("tile-split=" + desktop.MasterPercent);
+            c.WriteLine("tile-layout=" + DesktopPreferences.TileLayoutNames[desktop.TileLayout] + " (default for each desktop)");
             c.WriteLine("tile-gaps=" + desktop.TileInnerGap + "," + desktop.TileOuterGap + " (inner,outer; WM logical pixels)");
             c.WriteLine("windows=" + SettingsService.WindowsNames[settings.Current.Windows] + " (new windows)");
             c.WriteLine("wallpaper=" + SettingsService.WallpaperNames[settings.Current.Wallpaper] + " cursor=" + SettingsService.CursorNames[settings.Current.Cursor]);
@@ -205,6 +208,7 @@ internal static class ConfigurationCommands
             case "session": return SaveSession(c, c.Args[2]);
             case "animations": settings.SetAnimation(c.Args[2]); break;
             case "tile-split": settings.SetTileSplit(c.Args[2]); break;
+            case "tile-layout": settings.SetTileLayout(c.Args[2]); break;
             case "panel-position":
             {
                 if (c.Args[2] is not ("top" or "bottom")) { return c.Fail("panel-position takes top or bottom"); }

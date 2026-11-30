@@ -75,9 +75,13 @@ int zui_apply_motion(struct zui *u,long clock){
     if(percent==u->motion_percent)return 0;
     u->motion_percent=percent;return 1;
 }
+/* Programs that call zenith_gui_resize_enable_compact (kernel 0.0.84) can be
+ * asked for sizes down to 320x240; the kernel sends others nothing below 600x480. */
+#define ZUI_COMPACT_WIDTH 320
+#define ZUI_COMPACT_HEIGHT 240
 int zui_apply_viewport(struct zui *u,long handle,unsigned long capacity){
     struct zenith_viewport v={0};
-    if(zenith_gui_viewport(handle,&v)||v.version!=1||!(v.flags&1)||v.width<600||v.height<480||v.width>ZUI_MAX_WIDTH||v.height>ZUI_MAX_HEIGHT)return -1;
+    if(zenith_gui_viewport(handle,&v)||v.version!=1||!(v.flags&1)||v.width<ZUI_COMPACT_WIDTH||v.height<ZUI_COMPACT_HEIGHT||v.width>ZUI_MAX_WIDTH||v.height>ZUI_MAX_HEIGHT)return -1;
     if(v.width==(unsigned int)u->width&&v.height==(unsigned int)u->height)return 0;
     unsigned int *pixels=u->pixels;
     if((unsigned long)v.width*v.height>ZUI_MAX_PIXELS){zenith_gui_resize_refuse(handle);return 0;}

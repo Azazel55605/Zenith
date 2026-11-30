@@ -6,4 +6,5 @@ category	apps
 icon	folder
 change	0.3.0	Middle-click tabs, permissions kept on copies, progressive JPEG and interlaced PNG thumbnails
 change	0.4.0	Follows the widget and button styles and the icon set; tabs glide, progress eases, lists move; finished jobs also arrive as notifications
+change	0.4.1	Fits tiles down to 320×240 in the tiling WM on kernel 0.0.84 or later, so more windows show side by side
 planned	Removable drives

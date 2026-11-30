@@ -75,12 +75,18 @@ internal sealed class ProcessSurface : IDisposable
     private ulong _sizeGeneration;
     private bool _resizeEvent;
     public bool Resizable { get; private set; }
-    public int EnableResize()
+    /// <summary>Viewport flag 2 of call 614 (kernel 0.0.84): the client lays out down to
+    /// <see cref="CompactWidth"/> x <see cref="CompactHeight"/>, so tiles can be smaller than the usual minimum.</summary>
+    public bool Compact { get; private set; }
+    public const int MinimumWidth = 600, MinimumHeight = 480, CompactWidth = 320, CompactHeight = 240;
+    public (int Width, int Height) Minimum { get { lock (_gate) { return Compact ? (CompactWidth, CompactHeight) : (MinimumWidth, MinimumHeight); } } }
+    public int EnableResize(bool compact = false)
     {
         lock (_gate)
         {
             if (_closed || _disposed) { return -32; }
             if (!Resizable) { Resizable = true; _requestedWidth = Width; _requestedHeight = Height; _sizeGeneration = 1; }
+            Compact |= compact;
             return 0;
         }
     }
@@ -113,7 +119,8 @@ internal sealed class ProcessSurface : IDisposable
     {
         lock (_gate)
         {
-            if (!Resizable || _closed || _disposed || width < 600 || height < 480 || width > MaximumWidth || height > MaximumHeight
+            int minimumWidth = Compact ? CompactWidth : MinimumWidth, minimumHeight = Compact ? CompactHeight : MinimumHeight;
+            if (!Resizable || _closed || _disposed || width < minimumWidth || height < minimumHeight || width > MaximumWidth || height > MaximumHeight
                 || (long)width * height > MaximumPixels || (width == _requestedWidth && height == _requestedHeight) || _sizeGeneration == ulong.MaxValue) { return; }
             _requestedWidth = width; _requestedHeight = height; _sizeGeneration++; _resizeEvent = true; Monitor.PulseAll(_gate); WakeSignal.Request();
         }
@@ -429,7 +436,7 @@ internal sealed class ProcessGraphics : IDisposable
         surface.OwnerPid = pid;
         _surface = surface; _handle = 20000 + ++_opens; return _handle;
     }
-    public int EnableResize(int handle) => handle != _handle || _surface is null ? -9 : _surface.EnableResize();
+    public int EnableResize(int handle, bool compact = false) => handle != _handle || _surface is null ? -9 : _surface.EnableResize(compact);
     public int EnableKeyEdges(int handle) => handle != _handle || _surface is null ? -9 : _surface.EnableKeyEdges();
     public int EnablePointerMotion(int handle, int bits = 1) => handle != _handle || _surface is null ? -9 : _surface.EnablePointerMotion(bits);
     public byte[]? Viewport(int handle) => handle != _handle || _surface is null || _surface.Ended ? null : _surface.Viewport();

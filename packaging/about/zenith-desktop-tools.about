@@ -5,3 +5,4 @@ description	Small programs the desktop uses, such as the wallpaper picker.
 category	system
 icon	monitor
 change	0.5.0	Welcome and System Information follow the widget and button styles, the icon set and appearance changes live
+change	0.5.1	Fits tiles down to 320×240 in the tiling WM on kernel 0.0.84 or later, so more windows show side by side

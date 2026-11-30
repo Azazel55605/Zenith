@@ -283,7 +283,7 @@ static int open_window(const char *title)
                        : zenith_gui_open(DOOM_WINDOW_WIDTH, DOOM_WINDOW_HEIGHT, title, length(title));
     if (surface < 0 || zenith_gui_interactive(surface) < 0
         || !zui_init(&ui,pixels,DOOM_WINDOW_WIDTH,DOOM_WINDOW_HEIGHT)
-        || zenith_gui_resize_enable(surface) < 0) {
+        || zenith_gui_resize_enable_compact(surface) < 0) {
         print("doom: a graphical session with viewport support is required\n");
         return 0;
     }

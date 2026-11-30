@@ -9,3 +9,4 @@ change	0.1.0	Overview, updates, installed, browse, history and sources; package 
 change	0.2.0	Pages crossfade; counts animate; results also arrive as notifications
 change	0.2.1	Counts, lists and progress animate (the frame clock now runs)
 change	0.3.0	Enable or disable daily update checks and open the Updates page from the desktop notification.
+change	0.3.1	Fits tiles down to 320×240 in the tiling WM on kernel 0.0.84 or later, so more windows show side by side

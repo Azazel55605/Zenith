@@ -425,7 +425,7 @@ internal sealed unsafe class NativeProcess
             if (c.Call == 671)
             { return c.Arg0 > int.MaxValue || c.Arg1 != 0 || c.Arg2 != 0 ? -22 : graphics.EnableKeyEdges((int)c.Arg0); }
             if (c.Call == 614)
-            { return c.Arg0 > int.MaxValue || c.Arg1 != 1 || c.Arg2 != 0 ? -22 : graphics.EnableResize((int)c.Arg0); }
+            { return c.Arg0 > int.MaxValue || (c.Arg1 != 1 && c.Arg1 != 3) || c.Arg2 != 0 ? -22 : graphics.EnableResize((int)c.Arg0, c.Arg1 == 3); }
             if (c.Call == 613)
             {
                 if (c.Arg0 > int.MaxValue || c.Arg2 != 32) { return -22; }
@@ -440,7 +440,8 @@ internal sealed unsafe class NativeProcess
                 byte[] request = ReadUser(c.Arg1, 24);
                 int w = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(request.AsSpan(8));
                 int h = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(request.AsSpan(12));
-                if (w < 600 || h < 480 || w > ProcessSurface.MaximumWidth || h > ProcessSurface.MaximumHeight
+                // The surface also checks the size against its latest request, which respects its own minimum.
+                if (w < ProcessSurface.CompactWidth || h < ProcessSurface.CompactHeight || w > ProcessSurface.MaximumWidth || h > ProcessSurface.MaximumHeight
                     || (long)w * h > ProcessSurface.MaximumPixels) { return -22; }
                 // New surface + host frame + transfer buffer, retaining the old
                 // ones until the frame handoff. Refuse before changing the viewport.

@@ -2765,7 +2765,7 @@ int zenith_browser_run(const char *address)
     if (W.handle < 0)
         return 1;
     W.ui.foreground = W.material;
-    if (zenith_gui_interactive(W.handle) < 0 || zenith_gui_resize_enable(W.handle) < 0) {
+    if (zenith_gui_interactive(W.handle) < 0 || zenith_gui_resize_enable_compact(W.handle) < 0) {
         zenith_gui_close(W.handle);
         return 1;
     }

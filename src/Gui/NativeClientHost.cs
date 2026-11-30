@@ -174,7 +174,7 @@ internal sealed class NativeClientHost : IProcessGraphicsHost, IProcessTerminalH
         public override int OwnerPid => _surface.OwnerPid;
         public override bool UnifiedChrome => _surface.Resizable;
         public override bool CanResize => _surface.Resizable;
-        public override (int Width, int Height) MinimumSize => (600, 480 + TitleBarHeight);
+        public override (int Width, int Height) MinimumSize { get { var minimum = _surface.Minimum; return (minimum.Width, minimum.Height + TitleBarHeight); } }
         public override (int Width, int Height) MaximumSize => _surface.DynamicFramebuffer
             ? (ProcessSurface.MaximumWidth, ProcessSurface.MaximumHeight + TitleBarHeight) : (1920, 1200 + TitleBarHeight);
         protected override void OnResized() => _surface.RequestResize(Content.W, Content.H);

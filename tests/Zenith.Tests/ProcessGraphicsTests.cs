@@ -22,6 +22,32 @@ public sealed class ProcessGraphicsTests
         byte[] viewport = surface.Viewport();
         Assert.Equal(3840, BinaryPrimitives.ReadInt32LittleEndian(viewport.AsSpan(8)));
     }
+    [Fact]
+    public void OnlyCompactSurfacesAcceptViewportsBelowTheUsualMinimum()
+    {
+        static byte[] Accept(byte[] viewport)
+        {
+            var r = new byte[24];
+            BinaryPrimitives.WriteUInt32LittleEndian(r, 1);
+            viewport.AsSpan(8, 8).CopyTo(r.AsSpan(8));
+            viewport.AsSpan(16, 8).CopyTo(r.AsSpan(16));
+            return r;
+        }
+        using var usual = new ProcessSurface(640, 480, "usual");
+        Assert.Equal(0, usual.EnableResize());
+        Assert.Equal((600, 480), usual.Minimum);
+        usual.RequestResize(433, 676);
+        Assert.Equal(640, BinaryPrimitives.ReadInt32LittleEndian(usual.Viewport().AsSpan(8)));
+
+        using var compact = new ProcessSurface(640, 480, "compact");
+        Assert.Equal(0, compact.EnableResize(compact: true));
+        Assert.Equal((320, 240), compact.Minimum);
+        compact.RequestResize(319, 400);
+        Assert.Equal(640, BinaryPrimitives.ReadInt32LittleEndian(compact.Viewport().AsSpan(8)));
+        compact.RequestResize(433, 240);
+        Assert.Equal(0, compact.AcceptResize(Accept(compact.Viewport())));
+        Assert.Equal((433, 240), compact.FrameSize);
+    }
     private sealed class Host : IProcessGraphicsHost
     {
         public readonly List<ProcessSurface> Surfaces = new();

@@ -129,7 +129,7 @@ internal sealed partial class WindowManager
             if (w.IsFullscreen) { w.WindowedBounds = maximized; }
             else { w.SetBounds(maximized); }
         }
-        RefreshAutoTiles();
+        RefreshAutoTilesQuietly();
     }
 
     public void SetDisplayArea(Rect screen, Rect work)
@@ -152,7 +152,8 @@ internal sealed partial class WindowManager
             w.WindowedBounds = KeepBoundsIn(w.WindowedBounds, work);
             if (w.SnapRestore is Rect restore) { w.SnapRestore = KeepBoundsIn(restore, work); }
         }
-        RefreshAutoTiles();
+        RefreshAutoTilesQuietly();
+        _tileMoves.Clear();
     }
 
     public bool HasTransition => _transition is not null;
@@ -167,17 +168,18 @@ internal sealed partial class WindowManager
 
     internal void CancelPointerCapture()
     {
+        _tileDrag = _tileDrop = null;
         _dragging = null; _contentDrag = null; _lastTitleClick = null; _pointerWindow = null;
         _snapZone = SnapNone; _snapStart = 0;
         CancelPointerFocus();
     }
 
-    public bool IsDragging => _dragging is not null || _contentDrag is not null;
+    public bool IsDragging => _dragging is not null || _contentDrag is not null || _tileDrag is not null;
     /// <summary>A snap preview is on screen (the desktop composes everything while it shows).</summary>
-    public bool SnapPreviewShown => _snapZone != SnapNone && _dragging is not null;
+    public bool SnapPreviewShown => (_snapZone != SnapNone && _dragging is not null) || TileDropTarget is not null;
     /// <summary>The snap preview is still growing (the desktop keeps drawing).</summary>
     public bool SnapMoving => SnapPreviewShown && _snapStart != 0;
-    public int SnapZone => _snapZone;
+    public int SnapZone => TileDropTarget is not null ? 100 + _windows.IndexOf(_tileDrop!) : _snapZone;
 
     internal static int ZoneAt(Rect work, int x, int y) => WindowSnap.ZoneAt(work, x, y);
     internal static Rect SnapTarget(Rect work, int zone) => WindowSnap.Target(work, zone);
@@ -421,6 +423,13 @@ internal sealed partial class WindowManager
     /// <summary>Routes pointer and keyboard input. Returns true if the pointer was over a window.</summary>
     public bool HandleInput(Input input)
     {
+        if (_tileDrag is not null)
+        {
+            ContinueTileDrag(input);
+            RouteKeys(input);
+            return true;
+        }
+
         if (_dragging is not null)
         {
             if (input.Left)
@@ -501,6 +510,10 @@ internal sealed partial class WindowManager
                 else if (!hit.IsTiled)
                 {
                     StartDrag(hit, Edges.None, input.X, input.Y);
+                }
+                else if (!hit.IsMaximized && !hit.IsFullscreen)
+                {
+                    StartTileDrag(hit, input.X, input.Y);
                 }
             }
             else if (hit.Content.Contains(input.X, input.Y))
@@ -633,6 +646,7 @@ internal sealed partial class WindowManager
     public Zenith.Gui.Graphics.CursorShape CursorAt(int x, int y)
     {
         if (_dragging is not null) { return _edges == Edges.None ? Zenith.Gui.Graphics.CursorShape.Move : ShapeOf(_edges); }
+        if (_tileDrop is not null) { return Zenith.Gui.Graphics.CursorShape.Move; }
         if (_contentDrag is { TextContent: true }) { return Zenith.Gui.Graphics.CursorShape.Text; }
         Window? hit = HitTest(x, y, true);
         if (hit is null) { return Zenith.Gui.Graphics.CursorShape.Default; }
@@ -892,7 +906,13 @@ internal sealed partial class WindowManager
         top.BackdropDirty = known && top.BackdropGeneration == _generation - 1 ? DirtyUnder(top.Bounds, _changed) : new Rect(0, 0, 0, 0);
         top.BackdropStamp = sceneKey; top.BackdropBounds = top.Bounds; top.BackdropGeneration = _generation;
         bool hovered = _dragging is null && HitTest(mouseX, mouseY, includeResizeMargin: false) == top;
-        if (SnapPreviewShown)
+        if (TileDropTarget is Rect drop)
+        {
+            int corner = Decorations.Radius(Decorations.Current);
+            surface.FillRoundRect(drop.Inflate(-6), corner, (Theme.Accent & 0x00FFFFFFu) | 0x40000000u);
+            surface.StrokeRoundRect(drop.Inflate(-6), corner, (Theme.Accent & 0x00FFFFFFu) | 0xB0000000u);
+        }
+        else if (SnapPreviewShown)
         {
             Rect preview = SnapPreview();
             int radius = _snapZone == SnapTop ? 0 : Decorations.Radius(Decorations.Current);
@@ -916,7 +936,7 @@ internal sealed partial class WindowManager
 
     /// <param name="backdrop">Where material captures read what is behind the window: the surface itself for
     /// lower windows, the cached lower scene for the top one (the scene may still hold its last frame).</param>
-    private static void DrawWindow(Surface surface, Surface backdrop, Window w, int mouseX, int mouseY)
+    private void DrawWindow(Surface surface, Surface backdrop, Window w, int mouseX, int mouseY)
     {
         if (w.IsFullscreen) { DrawFullscreen(surface, backdrop, w); return; }
         Rect b = w.Bounds;
@@ -960,10 +980,18 @@ internal sealed partial class WindowManager
         if (!w.IsMaximized)
         {
             surface.StrokeRoundRect(b, radius, Decorations.Border(style, w.IsFocused));
+            // The focused tile is ringed in the accent colour, so the keyboard target shows among tiles that touch.
+            if (FocusRing(w))
+            {
+                surface.StrokeRoundRect(b, radius, Theme.Accent);
+                surface.StrokeRoundRect(b.Inflate(-1), Math.Max(0, radius - 1), Theme.Accent);
+            }
             surface.CompositeWindowCorners(b, radius);
         }
         FrameStats.ChromeTicks += FrameStats.Now - phase;
     }
+
+    private bool FocusRing(Window w) => AutoTile && w.IsTiled && w.IsFocused && !w.IsFullscreen && _visibleTiles > 1;
 
     private static void DrawFullscreen(Surface surface, Surface backdrop, Window w)
     {

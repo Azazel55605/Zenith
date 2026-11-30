@@ -1887,7 +1887,7 @@ int main(int argc,char **argv,char **envp){
     handle=material?zenith_gui_open_material(640,480,"Horizon",7):zenith_gui_open(640,480,"Horizon",7);
     if(handle<0){print("horizon: graphical session required\n");return 1;}
     ui.foreground=material;
-    if(zenith_gui_interactive(handle)<0||zenith_gui_resize_enable(handle)<0){zenith_gui_close(handle);return 1;}
+    if(zenith_gui_interactive(handle)<0||zenith_gui_resize_enable_compact(handle)<0){zenith_gui_close(handle);return 1;}
     /* 15 adds middle presses (kernel 0.0.67); older kernels refuse it and get 7. */
     ui.hover_supported=zenith_gui_input(handle,15)==0||zenith_gui_input(handle,7)==0||zenith_gui_pointer_motion(handle)==0;
     if(!(argc==1&&restore_tabs()))open_tab(start,1);

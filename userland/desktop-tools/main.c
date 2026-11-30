@@ -43,7 +43,7 @@ int main(int argc,char **argv){
     long handle=material?zenith_gui_open_material(600,480,about?"System Information":"Welcome",about?18:7):zenith_gui_open(600,480,about?"System Information":"Welcome",about?18:7);
     if(handle<0){print("desktop-tools: graphical session required\n");return 1;}
     ui.foreground=material;
-    if(zenith_gui_interactive(handle)<0||zenith_gui_resize_enable(handle)<0){zenith_gui_close(handle);return 1;}
+    if(zenith_gui_interactive(handle)<0||zenith_gui_resize_enable_compact(handle)<0){zenith_gui_close(handle);return 1;}
     print(about?"DESKTOP_SYSTEM_READY\n":"DESKTOP_WELCOME_READY\n");
     ui.hover_supported=zenith_gui_pointer_motion(handle)==0; /* -38 on older kernels */
     sidebar.base_id=10;

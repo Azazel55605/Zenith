@@ -1026,7 +1026,7 @@ int main(int argc,char **argv){
     handle=material?zenith_gui_open_material(640,480,"Equinox",7):zenith_gui_open(640,480,"Equinox",7);
     if(handle<0){print("equinox: graphical session required\n");return 1;}
     ui.foreground=material;
-    if(zenith_gui_interactive(handle)<0||zenith_gui_resize_enable(handle)<0){zenith_gui_close(handle);return 1;}
+    if(zenith_gui_interactive(handle)<0||zenith_gui_resize_enable_compact(handle)<0){zenith_gui_close(handle);return 1;}
     ui.hover_supported=zenith_gui_pointer_motion(handle)==0;
     refresh();
     print(have_disks?"EQUINOX_READY\n":"EQUINOX_NO_DISK_ABI\n");

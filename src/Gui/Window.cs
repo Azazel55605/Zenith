@@ -36,6 +36,8 @@ internal abstract class Window
 
     internal bool IsTiled { get; set; }
     internal bool TileHidden { get; set; }
+    /// <summary>Left out of the scene for one compose while an animation draws the window itself.</summary>
+    internal bool MotionHidden { get; set; }
     internal bool FloatingByChoice { get; set; }
     internal Rect? FloatingBounds { get; set; }
 

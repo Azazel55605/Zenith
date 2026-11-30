@@ -7,3 +7,4 @@ icon	file-archive
 change	0.3.0	Desktop WAD launcher and a larger resizable game window
 change	0.4.0	The launcher in the newer app layout: places, the folder heading, game names and sizes, a Play bar
 change	0.4.1	The launcher shows the window materials: transparency and blur from Application Style
+change	0.4.2	Fits tiles down to 320×240 in the tiling WM on kernel 0.0.84 or later, so more windows show side by side

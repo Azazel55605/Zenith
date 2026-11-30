@@ -6,3 +6,4 @@ category	apps
 icon	file-code
 change	0.3.0	Folding, several cursors and color schemes
 change	0.4.0	Follows the widget and button styles and the icon set; tabs glide
+change	0.4.1	Fits tiles down to 320×240 in the tiling WM on kernel 0.0.84 or later, so more windows show side by side

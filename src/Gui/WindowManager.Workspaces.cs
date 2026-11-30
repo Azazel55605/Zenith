@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Zenith.Core.Configuration;
+using Zenith.Gui.Graphics;
 
 namespace Zenith.Gui;
 
@@ -21,6 +22,8 @@ internal sealed partial class WindowManager
         }
     }
     public int WorkspaceGeneration { get; private set; }
+    /// <summary>The desktop index before the last switch: the slide runs away from it.</summary>
+    public int PreviousDesktopIndex { get; private set; }
 
     public bool IsOnActiveDesktop(Window window) => window.WorkspaceId == _activeDesktop;
     public string DesktopNameAt(int index) => _desktops[index].Name;
@@ -72,9 +75,45 @@ internal sealed partial class WindowManager
 
     private bool SwitchToDesktop(int index, Window? window)
     {
-        if (window is not null) { window.WorkspaceId = _desktops[index].Id; }
+        if (window is not null) { MoveWindow(window, _desktops[index].Id); }
         ChangeWorkspace(_desktops[index].Id);
         if (window is not null) { Focus(window); }
+        return true;
+    }
+
+    /// <summary>Gives a window to another desktop: it joins the end of the tiles there and leaves fullscreen,
+    /// maximized and snapped states behind, since those belong to the space it left.</summary>
+    private void MoveWindow(Window window, uint desktop)
+    {
+        if (window.WorkspaceId == desktop) { return; }
+        if (window.IsFullscreen) { ToggleFullscreen(window); }
+        if (window.IsMaximized && window.IsTiled) { ToggleMaximize(window); }
+        if (_pointerWindow == window) { window.OnPointerLeave(); _pointerWindow = null; }
+        if (_contentDrag == window || _dragging == window || _tileDrag == window) { CancelPointerCapture(); }
+        window.WorkspaceId = desktop;
+        TileLast(window);
+        // A window moved away is the most recent there, so it has the focus when that desktop is shown.
+        RecordFocus(window);
+        Zenith.Core.Log.Write("windows", "moved " + window.Title + " to desktop " + DesktopName(desktop));
+    }
+
+    /// <summary>Sends the focused window to the desktop at <paramref name="index"/> and stays here; the rest reflow.</summary>
+    public bool SendToDesktop(int index)
+    {
+        if (index < 0 || index >= _desktops.Length || _desktops[index].Id == _activeDesktop || Focused is not Window window) { return false; }
+        Rect from = window.Bounds;
+        bool tiled = window.IsTiled && !window.TileHidden;
+        MoveWindow(window, _desktops[index].Id);
+        window.IsFocused = false;
+        if (tiled) { RecordMove(window, from, leaving: true); }
+        else if (window == Top) { _transition = new(WindowChange.Closed, window, from); }
+        RefreshAutoTiles();
+        _lowerDirty = true;
+        foreach (Window w in _recentWindows)
+        {
+            if (!w.IsClosed && !w.IsMinimized && IsOnActiveDesktop(w)) { Focus(w); return true; }
+        }
+        FocusTopmostVisible();
         return true;
     }
 
@@ -103,9 +142,11 @@ internal sealed partial class WindowManager
             window.IsFocused = false;
             window.BackdropStamp = -1;
         }
-        if (id != _activeDesktop) { WorkspaceGeneration++; }
+        if (id != _activeDesktop) { WorkspaceGeneration++; PreviousDesktopIndex = ActiveDesktopIndex; }
         _activeDesktop = id;
-        RefreshAutoTiles();
+        // The desktop slides as a whole; its tiles do not animate on their own.
+        RefreshAutoTilesQuietly();
+        _tileMoves.Clear();
         _lowerDirty = true;
         foreach (Window window in _recentWindows)
         {

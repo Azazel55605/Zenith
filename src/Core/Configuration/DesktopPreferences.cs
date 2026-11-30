@@ -14,7 +14,10 @@ internal sealed record DesktopPreferences
     public const int MaximumDesktops = 8, MaximumPins = 6;
     public const int MinimumTileSplit = 25, DefaultTileSplit = 55, MaximumTileSplit = 75;
     public const int MaximumTileGap = 32;
+    /// <summary>WM layouts by their stored number (Zenith.Gui.TileLayout).</summary>
+    public static readonly string[] TileLayoutNames = { "master", "dwindle", "bsp", "grid", "monocle" };
     public int MasterPercent { get; init; } = DefaultTileSplit;
+    public uint TileLayout { get; init; }
     public int TileInnerGap { get; init; }
     public int TileOuterGap { get; init; }
     // Selection indices are also the stable values of the Meridian page.
@@ -177,6 +180,12 @@ internal sealed partial class SettingsService
                 if (TryTileSplit(value, out int percent)) { DesktopPreferences = DesktopPreferences with { MasterPercent = percent }; }
                 else { errors.Add(DesktopPath + ": invalid MASTER_PERCENT; using default split"); }
             }
+            if (fields.TryGetValue("WM_LAYOUT", out string? layout))
+            {
+                int index = Array.IndexOf(DesktopPreferences.TileLayoutNames, layout);
+                if (index >= 0) { DesktopPreferences = DesktopPreferences with { TileLayout = (uint)index }; }
+                else { errors.Add(DesktopPath + ": invalid WM_LAYOUT; using master and stack"); }
+            }
             if (fields.TryGetValue("WM_GAPS", out string? gaps))
             {
                 string[] pair = gaps.Split(',');
@@ -217,6 +226,18 @@ internal sealed partial class SettingsService
             };
             ReplaceDesktopFields(DesktopPath, fields);
             DesktopPreferences = DesktopPreferences with { MasterPercent = percent };
+        });
+    }
+
+    public void SetTileLayout(string value)
+    {
+        RequireRoot();
+        int index = Array.IndexOf(DesktopPreferences.TileLayoutNames, value);
+        if (index < 0) { throw new ArgumentException("tile-layout takes " + string.Join(", ", DesktopPreferences.TileLayoutNames)); }
+        WriteSettings(() =>
+        {
+            ReplaceDesktopFields(DesktopPath, new() { ["VERSION"] = "1", ["WM_LAYOUT"] = value });
+            DesktopPreferences = DesktopPreferences with { TileLayout = (uint)index };
         });
     }
 

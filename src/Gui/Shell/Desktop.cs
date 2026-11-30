@@ -99,6 +99,7 @@ internal sealed partial class Desktop : Zenith.Gui.Shell.Sunset.ISunsetHost
         var preferences = Zenith.Core.Configuration.SystemConfiguration.Settings.DesktopPreferences;
         Windows.InitializeDesktops(preferences.Desktops);
         Windows.SetTileLayout(preferences.MasterPercent, preferences.TileInnerGap, preferences.TileOuterGap);
+        Windows.SetDefaultTileLayout((TileLayout)preferences.TileLayout);
         _taskbar = CreateTaskbar(w, h);
         _toasts.RunAction = RunNotificationAction;
         // Meridian's wallpaper picker shows real previews, drawn by the same formulas (call 669).
@@ -698,11 +699,23 @@ internal sealed partial class Desktop : Zenith.Gui.Shell.Sunset.ISunsetHost
     private void StartTransition()
     {
         WindowTransition? change = Windows.TakeTransition();
-        if (_lock.IsLocked) { return; }
-        if (ApplyWorkspaceTransition()) { return; }
+        UpdateLayoutNotice();
+        if (_lock.IsLocked) { DropTileMoves(); return; }
+        if (ApplyWorkspaceTransition()) { DropTileMoves(); return; }
         var (shown, docked) = WantedBar();
         bool wasShown = _taskbar.Shown, wasDocked = _taskbar.Docked;
         bool barMoves = shown != wasShown || (shown && docked != wasDocked);
+        if (Windows.AutoTile && Windows.HasTileMoves)
+        {
+            int tilePercent = Zenith.Core.Configuration.SystemConfiguration.Settings.AnimationPercent;
+            _sceneDirty = true;
+            if (barMoves) { DropTileMoves(); }
+            else
+            {
+                _motion.Interrupt(); ReportMotion();
+                if (StartTileMotion(change, tilePercent)) { return; }
+            }
+        }
         if (change is null && !barMoves)
         {
             if (docked != wasDocked) { SetBar(shown, docked); _sceneDirty = true; }
@@ -1079,7 +1092,7 @@ internal sealed partial class Desktop : Zenith.Gui.Shell.Sunset.ISunsetHost
         Rect barArea = _taskbar.Shown ? _taskbar.Bounds.Inflate(Theme.ShadowSize + 8) : new Rect(0, 0, 0, 0);
         if (_lock.IsLocked) { ComposeLocked(start); return; }
         bool taskbarLabel = !_prism.IsOpen && !_switcher.Open && !_portal.IsOpen && !_sunset.IsOpen && _taskbar.HasHoverLabel(_input.X, _input.Y);
-        bool overlays = withoutTop || Windows.SnapPreviewShown || _toasts.IsShown || _prism.IsOpen || _switcher.Open || _portal.IsOpen || _sunset.IsOpen || _taskbar.PopupOpen || taskbarLabel || Zenith.Core.Sessions.SessionRuntime.Message is not null;
+        bool overlays = withoutTop || Windows.SnapPreviewShown || _toasts.IsShown || _prism.IsOpen || _switcher.Open || _portal.IsOpen || _sunset.IsOpen || _taskbar.PopupOpen || taskbarLabel || LayoutNoticeShown || Zenith.Core.Sessions.SessionRuntime.Message is not null;
         // After an animation or a pass without the top window, the scene does not hold a finished
         // frame: compose everything once.
         bool structural = _composeAll || !appearance || !_lowerValid || top != _lastTop || !Windows.LowerStructureUnchanged();
@@ -1169,6 +1182,7 @@ internal sealed partial class Desktop : Zenith.Gui.Shell.Sunset.ISunsetHost
             _scene.FillRoundRect(new Rect(12, 12, Math.Min(WidthForMessage(), _scene.Width - 24), 40), 6, Theme.Panel);
             _scene.DrawText(message, Fonts.Regular, 13, Theme.TextPrimary, 24, 24);
         }
+        DrawLayoutNotice();
         if (_toasts.IsShown) { _toasts.Draw(_scene, _input.X, _input.Y); }
         if (_prism.IsOpen) { _prism.Draw(_scene, _input.X, _input.Y); }
         if (_taskbar.Shown) { _taskbar.DrawOverflowList(_scene, _input.X, _input.Y); }

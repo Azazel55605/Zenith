@@ -897,7 +897,7 @@ int main(int argc,char **argv){
     handle=material?zenith_gui_open_material(640,480,"Orbit",5):zenith_gui_open(640,480,"Orbit",5);
     if(handle<0){print("orbit: graphical session required\n");return 1;}
     ui.foreground=material;
-    if(zenith_gui_interactive(handle)<0||zenith_gui_resize_enable(handle)<0){zenith_gui_close(handle);return 1;}
+    if(zenith_gui_interactive(handle)<0||zenith_gui_resize_enable_compact(handle)<0){zenith_gui_close(handle);return 1;}
     ui.hover_supported=zenith_gui_input(handle,15)==0||zenith_gui_input(handle,7)==0||zenith_gui_pointer_motion(handle)==0;
     load();load_history();
     if(have_service){

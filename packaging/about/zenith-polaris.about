@@ -5,5 +5,6 @@ description	A terminal for the Zenith shell with scrollback, selection and the c
 category	apps
 icon	terminal
 change	0.5.0	Follows the widget and button styles and the icon set; tabs and lists move
+change	0.5.1	Fits tiles down to 320×240 in the tiling WM on kernel 0.0.84 or later, so more windows show side by side
 replaces	Opens instead of the built-in Terminal, which stays for recovery
 planned	Tabs and layouts

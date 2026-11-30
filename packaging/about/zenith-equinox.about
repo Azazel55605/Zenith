@@ -5,3 +5,4 @@ description	See disks and partitions, and create, format, resize and mount them 
 category	system
 icon	hard-drive
 change	0.5.0	Follows the widget and button styles and the icon set; progress eases, lists and counts move
+change	0.5.1	Fits tiles down to 320×240 in the tiling WM on kernel 0.0.84 or later, so more windows show side by side

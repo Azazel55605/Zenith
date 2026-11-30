@@ -76,25 +76,53 @@ returns to the greeter with WM selected. Save the default in Meridian's session
 settings or run `session set-default wm` as root. `session=wm` selects it for a
 single boot. Choose Desktop or `session switch de` to return to floating placement.
 
-The first resizable window on a desktop gets the master tile. Subsequent windows
-share the stack. Wide screens prefer a master on the left and portrait screens
-prefer a master on top. Opening, closing, minimizing or restoring a window
-reflows its desktop. When the stack cannot fit another window at its minimum
-size, focusing that window shows its page. If two tiles cannot fit side by side
-or top to bottom, the focused tile gets the work area. Alt+Tab reaches windows
-on other pages. Fixed-size clients float. F11 uses the full display and restores
-the tile on exit.
+Each desktop arranges its resizable windows in one of five layouts:
+
+| Layout | Arrangement |
+|---|---|
+| Master (default) | The first window takes the master tile; the others share the stack. Wide screens put the master on the left, portrait screens on top |
+| Dwindle | Each window takes part of the space left, along its longer side, so the tiles spiral inwards. The first split uses the master share |
+| BSP | A new window splits the focused tile in two. Closing a tile gives its space to its sibling. Splits run along the longer side |
+| Grid | Equal rows of tiles; a short last row shares its width among fewer tiles |
+| Monocle | The focused window takes the work area; the others wait behind it |
+
+Ctrl+Left Alt+Space picks the next layout for the current desktop; add Shift for
+the previous one. A short notice names the layout. Each desktop keeps its own
+choice until the session ends. `settings set tile-layout bsp` saves the layout
+new desktops start with.
+
+Opening, closing, minimizing, swapping or moving a window reflows its desktop,
+and the tiles slide to their new places (unless animations are off). The
+focused tile has an accent ring when the desktop shows more than one tile.
+Drag a tile by its title onto another tile to swap them; the target is tinted
+while the pointer is over it.
+
+Tiles keep each program's minimum size. On kernel 0.0.84 and later, Polaris,
+Aurora, Horizon, Observatory, Orbit, Beacon, Equinox, Nebula, Doom and the
+desktop tools accept tiles down to 320×240 once rebuilt. Meridian and older
+packages keep 600×480. When the
+tiles cannot all fit at their minimum sizes, Master shows the stack in pages,
+and the other layouts keep the focused window and the most recently used ones.
+Left Alt+Page Up/Down and Alt+Tab reach the windows left out. Fixed-size
+clients float. F11 uses the full display and restores the tile on exit.
 
 | Shortcut | Action |
 |---|---|
 | Left Alt + Arrow | Focus the neighboring tile |
-| Left Alt + Page Up or Page Down | Cycle through every tile on this desktop, including hidden pages |
+| Left Alt + Page Up or Page Down | Cycle through every tile on this desktop, including hidden ones |
 | Left Alt + Shift + Arrow | Swap with that neighbor |
-| Left Alt + Minus or Equal | Shrink or grow the master by five percentage points |
+| Left Alt + Minus or Equal | Shrink or grow the focused tile by five percentage points (the master share, or the focused split in BSP) |
+| Ctrl + Left Alt + Space | Next layout for this desktop; with Shift, the previous one |
 | Ctrl + Left Alt + F | Float or retile the focused resizable window |
 | Ctrl + Left Alt + 1–8 | Select a configured desktop by its position |
 | Ctrl + Alt + Left or Right | Select the previous or next desktop |
 | Add Shift to a desktop shortcut | Move the focused window and follow it |
+| Left Alt + Shift + 1–8 | Send the focused window to that desktop and stay |
+
+A window moved to another desktop joins the end of its tiles there and leaves
+fullscreen and maximized states behind. Switching desktops slides the work area
+sideways, in the direction of the desktop chosen. Meridian's virtual-desktop
+animation setting turns that off.
 
 Run `wm` for the shortcut list. The initial master share is 55%.
 `settings set tile-split 60` saves a new default (25–75%). Set the panel in
